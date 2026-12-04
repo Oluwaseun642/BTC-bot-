@@ -1,5 +1,5 @@
-# THX GOLD V4.1 - XAUTUSDT SPOT - DATA ENGINE - RAPID TP $12 / $25 - DCA $4.00 per $35 DROP
-import os, time, threading, traceback, datetime
+# THX GOLD V4.2 - XAUTUSDT SPOT - DATA ENGINE - RAPID TP $12 / $25 - DCA $10.00 per $35 DROP
+import os, time, threading, traceback, datetime, math
 import requests
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from bybit_client import bybit_get, bybit_post
@@ -15,14 +15,14 @@ SYMBOL = "XAUTUSDT"
 COIN = "XAUT"
 TP1_UP = 12.0   # +$12 up -> sell 50%
 TP2_UP = 25.0   # +$25 up -> sell remaining 50%
-TP_FULL_UP = 35.0  # +$35 ~ +1% if DATA Engine sees strong LONG
-MIN_QTY = 0.001          # XAUT min qty
-MIN_ORDER_USDT = 4.00    # PATCHED: $6.50 -> $4.00 lowest viable for GOLD
-DCA_USDT = 4.00          # PATCHED: Buy $4.00 every $35 fall
+TP_FULL_UP = 35.0
+MIN_QTY = 0.001          # XAUT min qty - 3 decimals
+MIN_ORDER_USDT = 10.00   # PATCHED V4.2: $4.00 -> $10.00 - Bybit 170140 fix
+DCA_USDT = 10.00         # PATCHED V4.2: Buy $10.00 every $35 fall
 DCA_DROP = 35.0
 MAX_DCA_PER_DAY = 8
 POLL_SEC = 7
-COOLDOWN_AFTER_TP = 60   # 1 minute only
+COOLDOWN_AFTER_TP = 60
 
 # ---------- BALANCE / PRICE ----------
 def _coin_balance(coin):
@@ -91,7 +91,7 @@ def get_trend_5m():
 
 # ---------- DATA ENGINE ----------
 def data_engine(price, avg_price, pnl_usd_up, trend, trend_diff, rng, regime, balance, total_gold, dca_count_today):
-    hour = datetime.datetime.now(datetime.timezone.utc).hour + 1  # Naija time UTC+1
+    hour = datetime.datetime.now(datetime.timezone.utc).hour + 1
     session = "ASIA"
     session_boost = 0
     if 9 <= hour < 13:
@@ -129,6 +129,14 @@ def data_engine(price, avg_price, pnl_usd_up, trend, trend_diff, rng, regime, ba
     return "BUY", conf, f"Trend FLAT | {session} | Range ${rng:.0f} {regime} NewsMode={news_mode}"
 
 # ---------- ORDERS ----------
+def ceil_qty(qty):
+    # Round UP to 3 decimals for BUY - so $10 no go drop to $8.50
+    return math.ceil(qty * 1000) / 1000
+
+def floor_qty(qty):
+    # Round DOWN to 3 decimals for SELL - so we no sell pass wetin we get
+    return math.floor(qty * 1000) / 1000
+
 def spot_buy(usdt_amount):
     price = get_price()
     if price <= 0:
@@ -136,22 +144,25 @@ def spot_buy(usdt_amount):
     if usdt_amount < MIN_ORDER_USDT:
         log(f"[SKIP-BUY] ${usdt_amount:.2f} below min ${MIN_ORDER_USDT:.2f}")
         return False
-    qty = round(usdt_amount / price, 4)
+    qty = ceil_qty(usdt_amount / price)
     if qty < MIN_QTY:
         log(f"[SKIP-BUY] Qty {qty} below min {MIN_QTY}")
         return False
+    # Double check value after ceil
+    if qty * price < MIN_ORDER_USDT:
+        qty = ceil_qty((MIN_ORDER_USDT + 0.5) / price)
     r = bybit_post("/v5/order/create", {
         "category": "spot", "symbol": SYMBOL, "side": "Buy",
         "orderType": "Market", "qty": str(qty)
     })
     if str(r.get("retCode")) != "0":
-        log(f"[SPOT-BUY FAILED] ${usdt_amount:.2f} resp={str(r)[:200]}")
+        log(f"[SPOT-BUY FAILED] ${usdt_amount:.2f} qty {qty} resp={str(r)[:250]}")
         return False
     log(f"[SPOT-BUY] ${usdt_amount:.2f} -> {qty} XAUT @ ~{price:.2f}")
     return True
 
 def spot_sell_qty(qty_to_sell):
-    qty = round(qty_to_sell, 4)
+    qty = floor_qty(qty_to_sell)
     if qty < MIN_QTY:
         log(f"[SKIP-SELL] Qty {qty} below min {MIN_QTY}")
         return False
@@ -160,7 +171,7 @@ def spot_sell_qty(qty_to_sell):
         "orderType": "Market", "qty": str(qty)
     })
     if str(r.get("retCode")) != "0":
-        log(f"[SPOT-SELL FAILED] {qty} XAUT resp={str(r)[:200]}")
+        log(f"[SPOT-SELL FAILED] {qty} XAUT resp={str(r)[:250]}")
         return False
     log(f"[SPOT-SELL] {qty} XAUT sold")
     return True
@@ -213,7 +224,7 @@ def reset_position():
     tp1_done = False
 
 BAL = usdt_bal()
-log(f"START GOLD V4.1 Bal ${BAL:.2f} | XAUTUSDT SPOT | DATA ENGINE | DCA $4.00 per $35 drop | TP1 +$12 50% TP2 +$25 rest | Cooldown 60s | No SL | News Trading ON")
+log(f"START GOLD V4.2 Bal ${BAL:.2f} | XAUTUSDT SPOT | DATA ENGINE | DCA $10.00 per $35 drop | TP1 +$12 50% TP2 +$25 rest | Cooldown 60s | No SL | News Trading ON")
 
 # ---------- MAIN LOOP ----------
 while True:
@@ -263,7 +274,6 @@ while True:
         decision, conf, reason = data_engine(price, avg_price, pnl_up, trend, trend_diff, rng, regime, BAL, total_gold, dca_today)
         log(f"[DATA ENGINE] {decision} Conf {conf}% | {reason}")
 
-        # --- HAVE POSITION ---
         if total_gold > 0 and avg_price > 0:
             up = price - avg_price
 
@@ -274,13 +284,10 @@ while True:
                     last_tp_time = time.time()
 
             elif decision == "TP1" and not tp1_done:
-                # PATCHED: TP1 50% protection for $4.00 size
                 sell_qty = total_gold * 0.5
-                # If remaining < min qty, sell all
                 if total_gold - sell_qty < MIN_QTY:
                     sell_qty = total_gold
                     log(f"[TP1 PATCH] Remaining < min qty, sell ALL instead of 50%")
-                # If 50% sell value < $4.00 min, sell ALL - Bybit go reject $2 sell
                 elif sell_qty * price < MIN_ORDER_USDT:
                     sell_qty = total_gold
                     log(f"[TP1 PATCH] 50% sell ${sell_qty * price:.2f} < min ${MIN_ORDER_USDT:.2f}, sell ALL instead")
@@ -290,7 +297,6 @@ while True:
                     after = gold_bal()
                     sold = max(0, before - after)
                     if sold > 0:
-                        # If we sold all, reset. If we sold 50%, keep position
                         if sold >= total_gold - 0.0001:
                             reset_position()
                             last_tp_time = time.time()
@@ -317,7 +323,7 @@ while True:
                         last_buy_price = price
                         dca_today += 1
                         tp1_done = False
-                        log(f"[DCA $4.00] Fell $35 | Bought @ {price:.2f} Avg now {avg_price:.2f} DCA today {dca_today}/{MAX_DCA_PER_DAY}")
+                        log(f"[DCA $10.00] Fell $35 | Bought @ {price:.2f} Avg now {avg_price:.2f} DCA today {dca_today}/{MAX_DCA_PER_DAY}")
 
             elif dca_today >= MAX_DCA_PER_DAY:
                 log(f"[HOLD] Max DCA today reached {dca_today}/{MAX_DCA_PER_DAY} | Avg {avg_price:.2f} Price {price:.2f} Up +${up:.2f}")
@@ -328,7 +334,6 @@ while True:
             time.sleep(POLL_SEC)
             continue
 
-        # --- NO POSITION ---
         if decision == "BUY" and conf >= 60 and BAL >= MIN_ORDER_USDT:
             before = GOLD
             if spot_buy(DCA_USDT):
