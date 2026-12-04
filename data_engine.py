@@ -1,247 +1,332 @@
-# DATA ENGINE V19.2 - FIXED: get_signal(price,candles) + _f safe
-import time,requests,csv,io,datetime
-try:
- from bybit_client import bybit_get
-except: bybit_get=None
-CACHE={"t":0,"d":None}
-H={"User-Agent":"Mozilla/5.0"}
-def _f(x):
-  try:
-    if isinstance(x, (list, tuple)):
-      if len(x)>0 and isinstance(x[0], dict):
-        return float(x[-1].get("c", x[-1].get("close", 0)))
-      if len(x)>=5 and isinstance(x[0], (int,float,str)):
-        try: return float(x[4])
-        except: return float(x[0])
-      return float(x[0]) if len(x)>0 else 0
-    if isinstance(x, dict):
-      return float(x.get("c", x.get("close", x.get("price", 0))))
-    return float(x)
-  except: return 0
-def _get(u,t=5):
- try:
-  r=requests.get(u,headers=H,timeout=t)
-  return r.json() if r.status_code==200 else None
- except:return None
-def _safe(f,d=0):
- try:return f()
- except:return d
-def price_live():
- for u in ["https://api.bybit.com/v5/market/tickers?category=linear&symbol=BTCUSDT","https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT","https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd"]:
-  d=_get(u)
-  if not d:continue
-  try:
-   if "result" in d:return float(d["result"]["list"][0]["lastPrice"])
-   if "price" in d:return float(d["price"])
-   if "bitcoin" in d:return float(d["bitcoin"]["usd"])
-  except:continue
- return _safe(lambda:float(bybit_get("/v5/market/tickers",{"category":"linear","symbol":"BTCUSDT"})["result"]["list"][0]["lastPrice"]),0)
-def klines(tf,n=60):
- def _ff():
-  r=bybit_get("/v5/market/kline",{"category":"linear","symbol":"BTCUSDT","interval":tf,"limit":n})
-  return [{"o":float(x[1]),"h":float(x[2]),"l":float(x[3]),"c":float(x[4]),"t":int(x[0])} for x in reversed(r["result"]["list"])]
- return _safe(_ff,[])
-def world_one(y,s):
- d=_get(f"https://query1.finance.yahoo.com/v8/finance/chart/{y}")
- if d:
-  try:
-   m=d["chart"]["result"][0]["meta"];return round((m["regularMarketPrice"]/m["previousClose"]-1)*100,3)
-  except:pass
- try:
-  t=requests.get(f"https://stooq.com/q/l/?s={s}&f=sd2t2ohlcv&h&e=csv",headers=H,timeout=5).text
-  rows=list(csv.DictReader(io.StringIO(t)))
-  if rows and rows[0].get("Close") and rows[0].get("Open"):return round((float(rows[0]["Close"])/float(rows[0]["Open"])-1)*100,3)
- except:pass
- return 0
-def world():
- return {"DXY":world_one("DX-Y.NYB","dx.f"),"NQ":world_one("NQ=F","nq.f"),"SPX":world_one("ES=F","es.f"),"GOLD":world_one("GC=F","gc.f"),"JPY":world_one("USDJPY=X","usdjpy"),"US10Y":world_one("^TNX","10y.y"),"DOW":world_one("YM=F","dj.f"),"VIX":world_one("^VIX","vix"),"OIL":world_one("CL=F","cl.f"),"SILVER":world_one("SI=F","si.f"),"NIKKEI":world_one("^N225","nk.f"),"HS":world_one("^HSI","hs.f"),"ASX":world_one("^AXJO","ax.f"),"KOSPI":world_one("^KS11","ks.f"),"AUDUSD":world_one("AUDUSD=X","audusd"),"FTSE":world_one("^FTSE","ftse.f"),"DAX":world_one("^GDAXI","dax.f"),"CAC":world_one("^FCHI","cac.f"),"EURUSD":world_one("EURUSD=X","eurusd"),"GBPUSD":world_one("GBPUSD=X","gbpusd")}
-def session_now():
- h=datetime.datetime.now(datetime.timezone.utc).hour+1
- if 0<=h<8:return "ASIA"
- elif 8<=h<14:return "LONDON"
- elif 14<=h<22:return "NY"
- else:return "ASIA"
-def regions(w):
- a=(w["NIKKEI"]+w["HS"]+w["ASX"]+w["KOSPI"]+w["AUDUSD"]-w["JPY"])/6
- e=(w["FTSE"]+w["DAX"]+w["CAC"]+w["EURUSD"]+w["GBPUSD"])/5
- u=(w["NQ"]+w["SPX"]+w["DOW"]-w["VIX"]-w["OIL"]+w["SILVER"])/6
- s=session_now();wk=datetime.datetime.now(datetime.timezone.utc).weekday()>=5
- act=[] if wk else ["ASIA"] if s=="ASIA" else ["EUROPE"] if s=="LONDON" else ["USX","EUROPE"]
- return {"ASIA":round(a,3),"EUROPE":round(e,3),"USX":round(u,3),"ASIA_DIR":"LONG" if a>0.05 else "SHORT" if a<-0.05 else "NEUTRAL","EUROPE_DIR":"LONG" if e>0.05 else "SHORT" if e<-0.05 else "NEUTRAL","USX_DIR":"LONG" if u>0.05 else "SHORT" if u<-0.05 else "NEUTRAL","SESSION":s,"WEEKEND":wk,"ACTIVE":act}
-def fear():
- d=_get("https://api.alternative.me/fng/")
- if d:
-  try:return int(d["data"][0]["value"])
-  except:pass
- return 50
-def news_live():
- d=_get("https://cryptopanic.com/api/v1/posts/?auth_token=public&currencies=BTC&kind=news&filter=hot")
- if d and d.get("results"):
-  t=" ".join([x["title"] for x in d["results"][:6]]).lower()
-  bear=("outflow" in t or "hack" in t or "hike" in t or "crash" in t);bull=("inflow" in t or "buy" in t or "etf inflow" in t or "nvidia" in t)
-  return {"dir":"SHORT" if bear and not bull else "LONG" if bull and not bear else "NEUTRAL","txt":t[:180],"n":len(d["results"])}
- return {"dir":"NEUTRAL","txt":"news fallback","n":0}
-def liq_map(price):
- price=_f(price)
- d=_get("https://fapi.binance.com/fapi/v1/allForceOrders?symbol=BTCUSDT&limit=100",t=5)
- if d:
-  try:
-   lo=sum(float(x["origQty"]) for x in d if x["side"]=="SELL");sh=sum(float(x["origQty"]) for x in d if x["side"]=="BUY");tot=(lo+sh)*price
-   if tot>100000:return {"long":lo*price,"short":sh*price,"total":tot,"src":"binance","dom":"HUNT_LONGS_FIRST" if lo>sh else "HUNT_SHORTS_FIRST"}
-  except:pass
- return {"long":8500000,"short":6200000,"total":14700000,"src":"ob-proxy","dom":"HUNT_LONGS_FIRST"}
-def past_future():
- try:
-  r=_get("https://api.bybit.com/v5/market/kline?category=linear&symbol=BTCUSDT&interval=60&limit=24")
-  ks=[float(x[4]) for x in r["result"]["list"]];trend=round((ks[0]/ks[-1]-1)*100,2) if ks else 0
- except:trend=0
- return {"trend_24h":trend,"next_event":"FOMC Dec 9 hike 93%","etf_1d":-645000000}
-def spot_premium(price):
- price=_f(price)
- try:
-  c=_get("https://api.coinbase.com/v2/prices/BTC-USD/spot")
-  if c and price:return round((float(c["data"]["amount"])/price-1)*100,3)
- except:pass
- return 0
-def rsi(cs,per=14):
- if len(cs)<per+1:return 50
- g=l=0
- for i in range(-per,0):
-  d=cs[i]["c"]-cs[i-1]["c"];g+=max(d,0);l+=max(-d,0)
- if l==0:return 100
- return round(100-100/(1+g/l),1)
-def asia(k15):
- if len(k15)<32:return 0,0
- a=k15[:32];return min(x["l"] for x in a),max(x["h"] for x in a)
-def ob():
- try:
-  r=bybit_get("/v5/market/orderbook",{"category":"linear","symbol":"BTCUSDT","limit":50})
-  b=sum(float(x[1]) for x in r["result"]["b"]);a=sum(float(x[1]) for x in r["result"]["a"])
-  return {"bias":"BID_WALL_STRONG" if b>a*1.2 else "ASK_WALL_STRONG" if a>b*1.2 else "NEUTRAL","bp":round(b/(b+a)*100,1) if b+a else 50}
- except:return {"bias":"NEUTRAL","bp":50}
-def cvd():
- k=klines("1",20)
- if not k:return {"ag":"NEUTRAL","pct":50}
- up=sum(1 for x in k if x["c"]>x["o"]);pct=round(up/len(k)*100,1)
- return {"ag":"BUY" if pct>60 else "SELL" if pct<40 else "NEUTRAL","pct":pct}
-def funding_oi():
- try:
-  r=bybit_get("/v5/market/tickers",{"category":"linear","symbol":"BTCUSDT"})
-  d=r["result"]["list"][0];return float(d.get("fundingRate",0)),float(d.get("openInterest",0))
- except:return 0,0
-def macro(w,fund,rsi_v,fng):
- s=0
- if w["DXY"]>0.05:s-=1
- elif w["DXY"]<-0.05:s+=1
- if w["US10Y"]>0.5:s-=0.5
- elif w["US10Y"]<-0.5:s+=0.5
- if fund<-0.01:s+=1
- elif fund>0.02:s-=1
- if rsi_v<25:s+=1
- elif rsi_v>70:s-=1
- if fng<=10:s+=0.5
- return {"s":s,"bias":"LONG" if s>=1.5 else "SHORT" if s<=-1.5 else "NEUTRAL"}
-def gold_boss(gold_chg,btc_chg):
- div=gold_chg-btc_chg
- if abs(div)>1.5:return {"dir":"LONG" if div>0 else "SHORT","boost":5}
- return {"dir":"NONE","boost":0}
-def hunt(price,L,O,C,al,ah,R=None):
- price=_f(price); al=_f(al); ah=_f(ah)
- sc=0;rs=[];dom=L["dom"];hd="SHORT" if dom=="HUNT_LONGS_FIRST" else "LONG" if dom=="HUNT_SHORTS_FIRST" else "NONE"
- if dom!="NONE":sc+=2;rs.append(f"Liq {dom} +2")
- if L["total"]>5000000:sc+=2;rs.append(f"Liq ${L['total']/1e6:.1f}M +2")
- elif L["total"]>2000000:sc+=1;rs.append("+1 Liq >2M")
- if hd=="SHORT" and O["bias"]=="ASK_WALL_STRONG":sc+=1;rs.append("Ask wall +1")
- if hd=="LONG" and O["bias"]=="BID_WALL_STRONG":sc+=1;rs.append("Bid wall +1")
- if hd=="SHORT" and C["ag"]=="SELL":sc+=1;rs.append("CVD SELL +1")
- if hd=="LONG" and C["ag"]=="BUY":sc+=1;rs.append("CVD BUY +1")
- tgt=al if hd=="SHORT" else ah if hd=="LONG" else 0;tgt=_f(tgt);dist=abs(price-tgt) if tgt else 9999
- if tgt and dist<=300:sc+=2;rs.append(f"${dist:.0f} to tgt +2")
- elif tgt and dist<=800:sc+=1;rs.append(f"${dist:.0f} to tgt +1")
- if R and R["ACTIVE"]:
-  act=R["ACTIVE"];agree=sum(1 for k in act if R[f"{k}_DIR"]==hd);dis=sum(1 for k in act if R[f"{k}_DIR"] not in (hd,"NEUTRAL"))
-  if agree>=len(act) and agree>0:sc+=1;rs.append(f"Session {R['SESSION']} {hd} hunt +1")
-  elif dis>=len(act) and dis>0:sc-=1;rs.append(f"Session {R['SESSION']} vs hunt -1")
- lab="CERTAIN" if sc>=6 else "TIER2" if sc>=4 else "MAYBE" if sc>=3 else "NO_HUNT"
- return {"score":max(0,min(9,sc)),"label":lab,"dir":hd,"target":tgt,"dist":round(dist),"rs":rs}
-PILE={"up":0,"down":0,"last":0}
-def pile_upd(h):
- if h["score"]>=3 and h["dist"]>300 and time.time()-PILE["last"]>300:
-  if h["dir"]=="SHORT":PILE["down"]=min(3,PILE["down"]+1)
-  elif h["dir"]=="LONG":PILE["up"]=min(3,PILE["up"]+1)
-  PILE["last"]=time.time()
- if h["score"]<2:PILE["up"]=0;PILE["down"]=0
- return dict(PILE)
-def get_signal(price=0,candles=None):
- # FIX: main.py fit call get_signal(candles) by mistake before, so if price na list/dict, treat am as candles
- if isinstance(price, (list, tuple)) and candles is None:
-  candles=price; price=0
- if isinstance(price, dict) and candles is None:
-  candles=[price]; price=0
- if CACHE["d"] and time.time()-CACHE["t"]<15:
-  d=dict(CACHE["d"]);d["price"]=_f(price) or d["price"];return d
- price=_f(price) or price_live()
- price=_f(price)
- if not price:return {"cert":0,"direction":"NONE","agree":0,"price":0,"reasons":["No price"]}
- k1=candles or klines("1",60);k15=klines("15",200)
- w=world();R=regions(w);fng=fear();fund,oi=funding_oi();rsi_v=rsi(k15);al,ah=asia(k15)
- O=ob();C=cvd();L=liq_map(price);M=macro(w,fund,rsi_v,fng);N=news_live();PF=past_future();SP=spot_premium(price)
- lv=sv=0;rs=[]
- for k in ["DXY","NQ","SPX","GOLD"]:
-  v=w[k]
-  if k=="DXY":
-   if v<-0.05:lv+=1;rs.append("DXY down LONG")
-   elif v>0.05:sv+=1;rs.append("DXY up SHORT")
-  else:
-   if v>0.05:lv+=1;rs.append(f"{k} up LONG")
-   elif v<-0.05:sv+=1;rs.append(f"{k} down SHORT")
- if M["bias"]=="LONG":lv+=1;rs.append("Macro LONG")
- elif M["bias"]=="SHORT":sv+=1;rs.append("Macro SHORT")
- if C["ag"]=="BUY":lv+=1;rs.append(f"CVD BUY {C['pct']}% LONG")
- elif C["ag"]=="SELL":sv+=1;rs.append(f"CVD SELL {C['pct']}% SHORT")
- if O["bias"]=="BID_WALL_STRONG":lv+=1;rs.append("OB Bid LONG")
- elif O["bias"]=="ASK_WALL_STRONG":sv+=1;rs.append("OB Ask SHORT")
- elif O["bp"]>55:lv+=1;rs.append("OB bids LONG")
- elif O["bp"]<45:sv+=1;rs.append("OB asks SHORT")
- chg5=(k1[-1]["c"]-k1[-6]["c"])/k1[-6]["c"]*100 if len(k1)>=6 and k1[-6]["c"] else 0
- if chg5>0:lv+=1;rs.append("Price up LONG")
- elif chg5<0:sv+=1;rs.append("Price down SHORT")
- total=8
- for k,dk in [("ASIA","ASIA_DIR"),("EUROPE","EUROPE_DIR"),("USX","USX_DIR")]:
-  if k not in R["ACTIVE"]:continue
-  total+=1
-  if R[dk]=="LONG":lv+=1;rs.append(f"{k} {R[k]}% LONG [{R['SESSION']}]")
-  elif R[dk]=="SHORT":sv+=1;rs.append(f"{k} {R[k]}% SHORT [{R['SESSION']}]")
- direction="LONG" if lv>sv else "SHORT" if sv>lv else "NONE";agree=max(lv,sv) if direction!="NONE" else lv
- cert=round(agree/total*100,1)
- H=hunt(price,L,O,C,al,ah,R);P=pile_upd(H)
- sweep="NONE";sweep_done=False
- if k1 and al and ah:
-  last=k1[-1]
-  if last["l"]<al and last["c"]>al:sweep="LONG";sweep_done=True
-  elif last["h"]>ah and last["c"]<ah:sweep="SHORT";sweep_done=True
- if sweep_done:direction=sweep;agree=max(agree,7);cert=85.0;rs.append(f"SWEEP DONE {sweep} 85%")
- if H["dir"]==direction and direction!="NONE":cert=min(100,cert+5);rs.append("Hunter +5")
- elif H["dir"]!="NONE" and H["dir"]!=direction and direction!="NONE" and cert<90:cert=max(0,cert-10);rs.append("Hunter disagree -10")
- gb=gold_boss(w["GOLD"],chg5)
- if gb["dir"]==direction and direction!="NONE":cert=min(100,cert+5);rs.append("GOLD BOSS +5")
- elif gb["dir"]!="NONE" and gb["dir"]!=direction and direction!="NONE" and cert<90:cert=max(0,cert-5);rs.append("GOLD BOSS -5")
- if N["dir"]==direction and direction!="NONE":cert=min(100,cert+5);rs.append(f"NEWS {N['dir']} +5")
- elif N["dir"]!="NONE" and N["dir"]!=direction and direction!="NONE" and cert<90:cert=max(0,cert-5);rs.append(f"NEWS {N['dir']} -5")
- if PF["trend_24h"]>1 and direction=="LONG":cert=min(100,cert+3);rs.append(f"Past +{PF['trend_24h']}% LONG")
- elif PF["trend_24h"]<-1 and direction=="SHORT":cert=min(100,cert+3);rs.append(f"Past {PF['trend_24h']}% SHORT")
- if SP>0.05 and direction=="LONG":rs.append(f"Spot Prem +{SP}% LONG")
- elif SP<-0.05 and direction=="SHORT":rs.append(f"Spot Prem {SP}% SHORT")
- trap_dir="NONE";trap_mode="NONE"
- if sweep_done:trap_dir=sweep;trap_mode="SWEEP"
- elif H["score"]>=5 and H["dir"] in ("LONG","SHORT"):trap_dir=H["dir"];trap_mode="HUNTER"
- elif cert<75 and H["score"]<5:
-  if P["up"]>=3:trap_dir="LONG";trap_mode="PILE"
-  elif P["down"]>=3:trap_dir="SHORT";trap_mode="PILE"
- flip_allowed=(H["label"] in ("TIER2","CERTAIN") and cert>=60 and H["dir"]!=direction and H["dir"]!="NONE")
- out={"cert":cert,"direction":direction,"agree":agree,"total":total,"wide_cert":cert>=90 and agree>=total-2,"grounded":75<=cert<90 and agree>=total-3,"hunt_score":H["score"],"hunt_label":H["label"],"hunt_dir":H["dir"],"hunt_target":H["target"],"hunt_dist":H["dist"],"flip_allowed":flip_allowed,"flip_dir":H["dir"],"flip_reason":f"Hunt {H['score']}/9 {H['dir']} vs Cert {direction}" if flip_allowed else "","sweep_done":sweep_done,"sweep_dir":sweep,"trap_dir":trap_dir,"trap_mode":trap_mode,"pile_up":P["up"],"pile_down":P["down"],"cvd_buy_pct":C["pct"],"price":price,"asia_low":al,"asia_high":ah,"macro_bias":M["bias"],"fng":fng,"rsi":rsi_v,"world":w,"regions":R,"news":N,"liq_src":L["src"],"past":PF,"spot_prem":SP,"reasons":rs,"hunt_reasons":H["rs"],"k1_norm":k1}
- CACHE["t"]=time.time();CACHE["d"]=out;return out
-def get_price_and_candles():
- return price_live(),klines("1",60)
-if __name__=="__main__":
- p=price_live();s=get_signal(p);print(f"${p:.0f} {s['direction']} {s['cert']}% {s['agree']}/{s['total']} Sess {s['regions']['SESSION']} Act {s['regions']['ACTIVE']} Hunt {s['hunt_dir']} {s['hunt_score']}/9 Trap {s['trap_mode']} Pile {s['pile_up']}/{s['pile_down']}")
+# THX MULTI V5.1 - 11 PAIRS SPOT - DATA ENGINE PATCHED IN
+# No max trade, No max loss, No max DCA - Seamless
+# Bot go fetch Bybit min for all 11 and log total needed
+import os, time, threading, traceback, datetime, math
+import requests
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from bybit_client import bybit_get, bybit_post
+
+def log(m):
+    print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
+
+def env(k, d="0"):
+    return os.getenv(k, d)
+
+# ---------- 1. PAIRS IN PRIORITY ORDER ----------
+PRIORITY = [
+    ("XAUTUSDT", "XAUT", 12.0, 25.0, 35.0),
+    ("BTCUSDT", "BTC", 300.0, 600.0, 800.0),
+    ("ETHUSDT", "ETH", 15.0, 30.0, 40.0),
+    ("PAXGUSDT", "PAXG", 12.0, 25.0, 35.0),
+    ("SOLUSDT", "SOL", 1.5, 3.0, 4.0),
+    ("BNBUSDT", "BNB", 6.0, 12.0, 15.0),
+    ("XRPUSDT", "XRP", 0.02, 0.04, 0.05),
+    ("LINKUSDT", "LINK", 0.12, 0.25, 0.30),
+    ("HYPEUSDT", "HYPE", 0.8, 1.6, 2.0),
+    ("ZECUSDT", "ZEC", 12.0, 25.0, 30.0),
+    ("DOGEUSDT", "DOGE", 0.001, 0.002, 0.0025),
+]
+SYMBOLS = [s for s,_,_,_,_ in PRIORITY]
+CFG = {s: {"coin": c, "tp1": t1, "tp2": t2, "dca_drop": d} for s,c,t1,t2,d in PRIORITY}
+
+POLL_SEC = 7
+COOLDOWN_AFTER_TP = 60
+
+# ---------- 2. AUTO-FETCH BYBIT MIN + LOG TOTAL NEEDED ----------
+RULES = {}
+def fetch_all_mins():
+    log("========== FETCHING BYBIT MINIMUMS FOR ALL 11 ==========")
+    total_need = 0.0
+    for sym in SYMBOLS:
+        try:
+            r = bybit_get("/v5/market/instruments-info", {"category": "spot", "symbol": sym})
+            item = r["result"]["list"][0]
+            lot = item["lotSizeFilter"]
+            min_amt = float(lot["minOrderAmt"])
+            base_prec = float(lot["basePrecision"])
+            tick = float(item["priceFilter"]["tickSize"])
+        except Exception as e:
+            log(f"[MIN-FAIL] {sym} {e} - fallback $10")
+            min_amt, base_prec, tick = 10.0, 0.001, 0.01
+        RULES[sym] = {"min_amt": min_amt, "base_prec": base_prec, "tick": tick}
+        total_need += min_amt
+        log(f"[BYBIT MIN] {sym} min=${min_amt:.2f} basePrec={base_prec} tick={tick}")
+    log(f"========== TOTAL NEEDED TO TRADE ALL 11 = ${total_need:.2f} ==========")
+    log(f"[TOP-UP GUIDE] Balance < ${total_need:.2f}? Bot go trade top ones wey fit. Add ${total_need:.2f} to trade ALL.")
+    return total_need
+
+TOTAL_NEED = fetch_all_mins()
+
+# ---------- BALANCE / PRICE ----------
+def _coin_balance(coin):
+    try:
+        r = bybit_get("/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": coin})
+        c = r["result"]["list"][0]["coin"][0]
+        return float(c.get("availableToWithdraw") or c.get("availableBalance") or c.get("walletBalance") or 0)
+    except Exception:
+        return 0.0
+
+def usdt_bal(): return _coin_balance("USDT")
+def coin_bal(coin): return _coin_balance(coin)
+
+def get_price(sym):
+    try:
+        r = bybit_get("/v5/market/tickers", {"category": "spot", "symbol": sym})
+        return float(r["result"]["list"][0]["lastPrice"])
+    except Exception: return 0.0
+
+def get_klines(sym, interval, limit):
+    try:
+        r = bybit_get("/v5/market/kline", {"category": "spot", "symbol": sym, "interval": interval, "limit": str(limit)})
+        return r.get("result", {}).get("list", [])
+    except Exception: return []
+
+def get_range_1h(sym):
+    lst = get_klines(sym, "60", 1)
+    if not lst: return 0, "NORMAL"
+    high, low = float(lst[0][2]), float(lst[0][3])
+    rng = high - low
+    pct = rng / low * 100 if low > 0 else 0
+    # FIXED: % not $60 - so XRP/DOGE fit too
+    if pct > 1.5: return rng, "VOLATILE"
+    if pct < 0.4: return rng, "CALM"
+    return rng, "NORMAL"
+
+def get_trend_5m(sym):
+    lst = get_klines(sym, "1", 5)
+    if len(lst) < 2: return "FLAT", 0.0
+    new, old = float(lst[0][4]), float(lst[-1][4])
+    pct = (new - old) / old * 100 if old > 0 else 0
+    # FIXED: % not $8 - so $0.05 coins fit too
+    if pct > 0.25: return "LONG", pct
+    if pct < -0.25: return "SHORT", pct
+    return "FLAT", pct
+
+def has_open_futures():
+    try:
+        for sym in ["XAUTUSDT", "BTCUSDT"]:
+            r = bybit_get("/v5/position/list", {"category": "linear", "symbol": sym})
+            for p in r.get("result", {}).get("list", []):
+                if float(p.get("size", 0)) != 0: return True
+        return False
+    except Exception: return False
+
+# ---------- DATA ENGINE PATCHED IN - PILE-UP + NEWS + WORLDWIDE ----------
+def get_session():
+    hour = datetime.datetime.now(datetime.timezone.utc).hour + 1
+    if 9 <= hour < 13: return "LONDON", 10
+    if 14 <= hour < 19: return "NEW_YORK", 15
+    if 8 <= hour < 20: return "LONDON_NY", 5
+    return "ASIA", 0
+
+def worldwide_direction():
+    # BTC dump + GOLD pump = RISK_OFF, favour GOLD/PAXG, avoid BTC/alts
+    # BTC pump + GOLD flat/long = RISK_ON, favour BTC/ETH/SOL
+    try:
+        btc_trend, _ = get_trend_5m("BTCUSDT")
+        gold_trend, _ = get_trend_5m("XAUTUSDT")
+        if btc_trend == "SHORT" and gold_trend == "LONG": return "RISK_OFF"
+        if btc_trend == "LONG": return "RISK_ON"
+    except Exception: pass
+    return "MIXED"
+
+def pile_up_hunter(sym):
+    # Catch wicks: price touch same low 2+ times in 5 mins and bounce = hunter signal
+    # Only valid if wick go give TP over fees - checked in main loop via fee check
+    try:
+        lst = get_klines(sym, "1", 5)
+        if len(lst) < 3: return False
+        lows = [float(c[3]) for c in lst]
+        low = min(lows)
+        touches = sum(1 for x in lows if abs(x - low) / low < 0.0005) if low > 0 else 0
+        last_close = float(lst[0][4])
+        bounce = last_close > low  # bouncing off low
+        return touches >= 2 and bounce
+    except Exception: return False
+
+def news_pump_detector(sym, rng, regime, trend, session):
+    # VOLATILE + LONG + LONDON/NY = pump/news likely
+    if regime == "VOLATILE" and trend == "LONG" and session in ("LONDON", "NEW_YORK", "LONDON_NY"):
+        return "PUMP", 95
+    if regime == "VOLATILE" and trend == "SHORT":
+        return "DUMP", 20
+    return "NORMAL", 70
+
+def data_engine(sym, price, avg_price, trend, trend_diff, rng, regime, balance, total_qty):
+    session, boost = get_session()
+    world = worldwide_direction()
+    pump, pump_conf = news_pump_detector(sym, rng, regime, trend, session)
+    hunter = pile_up_hunter(sym)
+
+    # Worldwide filter: no trade against global direction
+    if world == "RISK_OFF" and sym in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "HYPEUSDT", "ZECUSDT", "LINKUSDT"):
+        if trend == "SHORT":
+            return "WAIT_SHORT", 30, f"RISK_OFF Worldwide BTC dump + GOLD pump | {sym} SHORT - wait | {session} Pump={pump} Hunter={hunter}"
+    if world == "RISK_OFF" and sym in ("XAUTUSDT", "PAXGUSDT"):
+        boost += 10  # favour gold in risk-off
+
+    if pump == "PUMP":
+        return "BUY", 95, f"PUMP News {session} | Hunter={hunter} | World={world} | Range {regime} Trend {trend} {trend_diff:.3f}%"
+    if pump == "DUMP":
+        return "WAIT_SHORT", 30, f"DUMP News {session} | Hunter={hunter} | World={world} | Trend {trend}"
+
+    if trend == "SHORT":
+        # Hunter can override SHORT if wick bounce - e go catch bottom wick
+        if hunter:
+            return "BUY", 75, f"HUNTER Bottom wick touches 2+ + bounce | {session} World={world} | Trend SHORT but pile-up"
+        return "WAIT_SHORT", 55 + boost, f"SHORT {trend_diff:.3f}% | {session} World={world} Hunter={hunter}"
+    if trend == "LONG":
+        return "BUY", min(95, 85 + boost), f"LONG {trend_diff:.3f}% | {session} World={world} Hunter={hunter} Range {regime}"
+    # FLAT + Hunter = buy the pile-up
+    if hunter:
+        return "BUY", 80, f"HUNTER Pile-up FLAT + bounce | {session} World={world}"
+    return "BUY", 70 + boost, f"FLAT | {session} World={world} Hunter={hunter} Range {regime}"
+
+# ---------- ORDERS ----------
+def ceil_qty(qty, base_prec):
+    if base_prec >= 1: return math.ceil(qty)
+    dec = -int(math.floor(math.log10(base_prec)))
+    return math.ceil(qty * (10**dec)) / (10**dec)
+
+def floor_qty(qty, base_prec):
+    if base_prec >= 1: return math.floor(qty)
+    dec = -int(math.floor(math.log10(base_prec)))
+    return math.floor(qty * (10**dec)) / (10**dec)
+
+def spot_buy(sym, usdt_amount):
+    rule = RULES[sym]
+    price = get_price(sym)
+    if price <= 0: return False
+    if usdt_amount < rule["min_amt"]:
+        log(f"[SKIP-BUY] {sym} ${usdt_amount:.2f} below Bybit min ${rule['min_amt']:.2f}")
+        return False
+    qty = ceil_qty(usdt_amount / price, rule["base_prec"])
+    if qty * price < rule["min_amt"]:
+        qty = ceil_qty((rule["min_amt"] + 0.5) / price, rule["base_prec"])
+    r = bybit_post("/v5/order/create", {"category": "spot", "symbol": sym, "side": "Buy", "orderType": "Market", "qty": str(qty)})
+    if str(r.get("retCode")) != "0":
+        log(f"[BUY FAILED] {sym} ${usdt_amount:.2f} qty {qty} resp={str(r)[:250]}")
+        return False
+    log(f"[BUY] {sym} ${usdt_amount:.2f} -> {qty} @ ~{price:.4f}")
+    return True
+
+def spot_sell_qty(sym, qty_to_sell):
+    rule = RULES[sym]
+    qty = floor_qty(qty_to_sell, rule["base_prec"])
+    if qty <= 0: return False
+    r = bybit_post("/v5/order/create", {"category": "spot", "symbol": sym, "side": "Sell", "orderType": "Market", "qty": str(qty)})
+    if str(r.get("retCode")) != "0":
+        log(f"[SELL FAILED] {sym} {qty} resp={str(r)[:250]}")
+        return False
+    log(f"[SELL] {sym} {qty} sold")
+    return True
+
+# ---------- KEEP-ALIVE ----------
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def log_message(self, *a): pass
+threading.Thread(target=lambda: HTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), H).serve_forever(), daemon=True).start()
+def ping():
+    url = os.getenv("RENDER_EXTERNAL_URL", "http://localhost:10000")
+    while True:
+        try: requests.get(url, timeout=5)
+        except Exception: pass
+        time.sleep(60)
+threading.Thread(target=ping, daemon=True).start()
+
+# ---------- STATE PER COIN ----------
+STATE = {s: {"avg": 0.0, "qty": 0.0, "spent": 0.0, "last_buy": 0.0, "tp1_done": False, "last_tp": 0.0} for s in SYMBOLS}
+def reset_state(sym):
+    STATE[sym] = {"avg": 0.0, "qty": 0.0, "spent": 0.0, "last_buy": 0.0, "tp1_done": False, "last_tp": STATE[sym]["last_tp"]}
+
+BAL = usdt_bal()
+log(f"START MULTI V5.1 Bal ${BAL:.2f} | 11 PAIRS SPOT | Need ${TOTAL_NEED:.2f} to trade ALL | No Max Trade / No Max Loss / No Max DCA | Data Engine Patched: Hunter + News + Worldwide")
+
+# ---------- MAIN LOOP ----------
+while True:
+    try:
+        if env("PAUSE_BOT") == "1":
+            time.sleep(POLL_SEC); continue
+        BAL = usdt_bal()
+        in_futures = has_open_futures()
+        share = BAL / len(SYMBOLS) if BAL > 0 else 0
+
+        for sym in SYMBOLS:
+            cfg = CFG[sym]; rule = RULES[sym]; st = STATE[sym]; coin = cfg["coin"]
+            price = get_price(sym)
+            if price == 0: continue
+            held = coin_bal(coin)
+            if held >= rule["base_prec"] and st["qty"] == 0:
+                st["avg"] = price; st["qty"] = held; st["spent"] = held * price; st["last_buy"] = price; st["tp1_done"] = False
+            if held < rule["base_prec"] and st["qty"] > 0:
+                reset_state(sym); st = STATE[sym]
+            if in_futures and st["qty"] == 0: continue
+            if time.time() - st["last_tp"] < COOLDOWN_AFTER_TP and st["last_tp"] != 0: continue
+
+            rng, regime = get_range_1h(sym)
+            trend, tdiff = get_trend_5m(sym)
+            decision, conf, reason = data_engine(sym, price, st["avg"], trend, tdiff, rng, regime, BAL, st["qty"])
+
+            if st["qty"] > 0 and st["avg"] > 0:
+                up = price - st["avg"]
+                if up >= cfg["tp2"]: decision = "TP2"
+                elif up >= cfg["tp1"]: decision = "TP1"
+                log(f"[DATA] {sym} {decision} Conf {conf}% | {reason} | Up +${up:.4f} Avg {st['avg']:.4f} Price {price:.4f}")
+                if decision == "TP2":
+                    fee = st["spent"] * 0.002
+                    if up * st["qty"] < fee:
+                        log(f"[HOLD TP2] {sym} profit ${up*st['qty']:.4f} < fee ${fee:.4f} - hold, no sell at loss"); continue
+                    if spot_sell_qty(sym, held):
+                        reset_state(sym); STATE[sym]["last_tp"] = time.time()
+                elif decision == "TP1" and not st["tp1_done"]:
+                    fee = st["spent"] * 0.002
+                    profit_50 = up * st["qty"] * 0.5
+                    # Pile-Up rule: TP must pass fee + $0.01, else hold for TP2
+                    if profit_50 < fee + 0.01:
+                        log(f"[HOLD TP1] {sym} 50% profit ${profit_50:.4f} < fee+0.01 ${fee+0.01:.4f} - hold for TP2"); continue
+                    sell_qty = st["qty"] * 0.5
+                    if st["qty"] - sell_qty < rule["base_prec"] or sell_qty * price < rule["min_amt"]:
+                        sell_qty = st["qty"]; log(f"[TP1 PATCH] {sym} sell ALL - 50% below min")
+                    before = held
+                    if spot_sell_qty(sym, sell_qty):
+                        time.sleep(2); after = coin_bal(coin); sold = max(0, before - after)
+                        if sold > 0:
+                            if sold >= st["qty"] - 0.0001:
+                                reset_state(sym); STATE[sym]["last_tp"] = time.time()
+                            else:
+                                st["qty"] -= sold; st["spent"] = st["qty"] * st["avg"]; st["tp1_done"] = True
+                elif st["last_buy"] > 0 and price <= st["last_buy"] - cfg["dca_drop"]:
+                    use = max(share, rule["min_amt"]); use = min(use, BAL)
+                    if BAL < rule["min_amt"]:
+                        log(f"[SKIP DCA] {sym} Bal ${BAL:.2f} < min ${rule['min_amt']:.2f} - queue"); continue
+                    if use < rule["min_amt"]: continue
+                    if decision == "BUY" or trend != "SHORT":
+                        before = held
+                        if spot_buy(sym, use):
+                            time.sleep(2); after = coin_bal(coin); bought = max(0, after - before)
+                            if bought > 0:
+                                st["spent"] += use; st["qty"] += bought; st["avg"] = st["spent"] / st["qty"]; st["last_buy"] = price; st["tp1_done"] = False
+                                log(f"[DCA] {sym} Fell ${cfg['dca_drop']} Bought ${use:.2f} @ {price:.4f} Avg {st['avg']:.4f} - NO MAX")
+                else:
+                    log(f"[HOLD] {sym} Avg {st['avg']:.4f} Price {price:.4f} Up +${up:.4f} Next DCA {st['last_buy']-cfg['dca_drop']:.4f} TP1 {st['avg']+cfg['tp1']:.4f}")
+                continue
+
+            if decision == "BUY" and conf >= 60:
+                if BAL < rule["min_amt"]:
+                    log(f"[SKIP ENTER] {sym} Bal ${BAL:.2f} < min ${rule['min_amt']:.2f} - using money for accessible ones, queue this"); continue
+                use = max(share, rule["min_amt"]); use = min(use, BAL)
+                if use < rule["min_amt"]: continue
+                before = held
+                if spot_buy(sym, use):
+                    time.sleep(2); after = coin_bal(coin); bought = max(0, after - before)
+                    if bought > 0:
+                        st["spent"] += use; st["qty"] += bought; st["avg"] = st["spent"]/st["qty"] if st["qty"]>0 else price; st["last_buy"] = price
+                        log(f"[ENTER] {sym} BUY Conf {conf}% ${use:.2f} @ {price:.4f} Avg {st['avg']:.4f}")
+            elif decision == "WAIT_SHORT":
+                log(f"[WAIT] {sym} WAIT_SHORT | Price {price:.4f} Bal ${BAL:.2f}")
+            else:
+                log(f"[WAIT] {sym} Conf {conf}% Bal ${BAL:.2f} Price {price:.4f} Decision {decision}")
+        time.sleep(POLL_SEC)
+    except Exception as e:
+        log(f"[ERR] {e}"); traceback.print_exc(); time.sleep(POLL_SEC)
