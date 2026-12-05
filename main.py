@@ -1,10 +1,13 @@
-# THX MULTI V5 - 11 PAIRS SPOT - PATCHED FROM V4.2
-# No max trade, No max loss, No max DCA - Seamless
-# Bot go fetch Bybit min for all 11 and log am
+# THX MULTI V6 - MAIN.PY - HANDS ONLY - SPLIT FROM V5
+# NO brain inside. Brain na data_engine.py V19.4 (No Flip).
+# NO duplicate: no data_engine(), no get_range_1h(), no get_trend_5m() here.
+# NO flip. NO dead code.
 import os, time, threading, traceback, datetime, math
 import requests
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from bybit_client import bybit_get, bybit_post
+# ONE-WAY IMPORT ONLY: Main -> Data Engine. Data Engine NEVER import Main.
+from data_engine import get_signal, get_price_and_candles
 
 def log(m):
     print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
@@ -12,13 +15,12 @@ def log(m):
 def env(k, d="0"):
     return os.getenv(k, d)
 
-# ---------- 1. PAIRS IN PRIORITY ORDER - Most valuable first ----------
-# If balance small, bot go trade top ones first, queue rest
+# ---------- 1. PAIRS - OLD, KEPT ----------
 PRIORITY = [
-    ("XAUTUSDT", "XAUT", 12.0, 25.0, 35.0),   # GOLD - TP1, TP2, DCA drop in price units
+    ("XAUTUSDT", "XAUT", 12.0, 25.0, 35.0),
     ("BTCUSDT", "BTC", 300.0, 600.0, 800.0),
     ("ETHUSDT", "ETH", 15.0, 30.0, 40.0),
-    ("PAXGUSDT", "PAXG", 12.0, 25.0, 35.0),   # PAX GOLD - Silver replacement, XAG no Spot
+    ("PAXGUSDT", "PAXG", 12.0, 25.0, 35.0),
     ("SOLUSDT", "SOL", 1.5, 3.0, 4.0),
     ("BNBUSDT", "BNB", 6.0, 12.0, 15.0),
     ("XRPUSDT", "XRP", 0.02, 0.04, 0.05),
@@ -27,19 +29,34 @@ PRIORITY = [
     ("ZECUSDT", "ZEC", 12.0, 25.0, 30.0),
     ("DOGEUSDT", "DOGE", 0.001, 0.002, 0.0025),
 ]
-SYMBOLS = [s for s,_,_,_,_ in PRIORITY]
-CFG = {s: {"coin": c, "tp1": t1, "tp2": t2, "dca_drop": d} for s,c,t1,t2,d in PRIORITY}
+SYMBOLS = [s for s, _, _, _, _ in PRIORITY]
+CFG = {s: {"coin": c, "tp1": t1, "tp2": t2, "dca_drop": d} for s, c, t1, t2, d in PRIORITY}
 
 POLL_SEC = 7
-COOLDOWN_AFTER_TP = 60
-# NO MAX_DCA, NO MAX LOSS, NO MAX TRADE - removed on purpose
+COOLDOWN_AFTER_TP = 60  # OLD, KEPT: 60s to check pump / news / worldwide / macro
+# NEW: Money + TP constants - from our new analysis
+ENTER_PCT = 0.60   # 60% for ENTER, 40% reserve for DCA
+TP1_PCT = 0.005    # 0.5% base
+TP2_PCT = 0.01     # 1.0% base
+DCA_PCT = 0.008    # -0.8% dip also trigger DCA, not only $ drop
+FEE_PCT = 0.002    # 0.2% Bybit fee
 
-# ---------- 2. AUTO-FETCH BYBIT MIN + LOG AM ----------
-# Bot go tell us for logs how much we need to add to trade everything
-RULES = {}  # symbol -> {min_amt, base_prec, tick}
+# ---------- 2. BYBIT MIN - OLD + NEW LOG ----------
+RULES = {}
+
+def _coin_balance(coin):
+    try:
+        r = bybit_get("/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": coin})
+        c = r["result"]["list"][0]["coin"][0]
+        return float(c.get("availableToWithdraw") or c.get("availableBalance") or c.get("walletBalance") or 0)
+    except Exception:
+        return 0.0
+
+def usdt_bal(): return _coin_balance("USDT")
+def coin_bal(coin): return _coin_balance(coin)
 
 def fetch_all_mins():
-    log("========== FETCHING BYBIT MINIMUMS FOR ALL 11 ==========")
+    log("========== SYNCING BYBIT MIN - ONE BY ONE ==========")
     total_need = 0.0
     for sym in SYMBOLS:
         try:
@@ -55,27 +72,21 @@ def fetch_all_mins():
         RULES[sym] = {"min_amt": min_amt, "base_prec": base_prec, "tick": tick}
         total_need += min_amt
         log(f"[BYBIT MIN] {sym} min=${min_amt:.2f} basePrec={base_prec} tick={tick}")
+        time.sleep(0.2)  # NEW: one-by-one, no rush Bybit
+    # NEW: log your balance + how much to add
+    bal_now = usdt_bal()
+    need_add = max(0, total_need - bal_now)
     log(f"========== TOTAL NEEDED TO TRADE ALL 11 = ${total_need:.2f} ==========")
-    log(f"[TOP-UP GUIDE] If your balance < ${total_need:.2f}, bot go trade top ones wey fit. Add ${total_need:.2f} to trade ALL.")
+    log(f"[BALANCE] You get ${bal_now:.2f} | Need ${total_need:.2f} | Add ${need_add:.2f} USDT to trade ALL")
+    if need_add > 0:
+        log(f"[TOP-UP GUIDE] Buy ${need_add:.2f} USDT (P2P / Deposit) to unlock all 11. Bot go trade accessible ones now.")
+    else:
+        log(f"[TOP-UP GUIDE] Balance don reach. Bot go trade ALL 11.")
     return total_need
 
 TOTAL_NEED = fetch_all_mins()
 
-# ---------- BALANCE / PRICE ----------
-def _coin_balance(coin):
-    try:
-        r = bybit_get("/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": coin})
-        c = r["result"]["list"][0]["coin"][0]
-        return float(c.get("availableToWithdraw") or c.get("availableBalance") or c.get("walletBalance") or 0)
-    except Exception:
-        return 0.0
-
-def usdt_bal():
-    return _coin_balance("USDT")
-
-def coin_bal(coin):
-    return _coin_balance(coin)
-
+# ---------- PRICE / SPREAD - NEW ----------
 def get_price(sym):
     try:
         r = bybit_get("/v5/market/tickers", {"category": "spot", "symbol": sym})
@@ -83,29 +94,15 @@ def get_price(sym):
     except Exception:
         return 0.0
 
-def get_range_1h(sym):
+def get_spread_pct(sym):
+    # NEW: Spread NO hide. We go ADD am to TP so TP cover spread + fee.
     try:
-        r = bybit_get("/v5/market/kline", {"category": "spot", "symbol": sym, "interval": "60", "limit": "1"})
-        lst = r.get("result", {}).get("list", [])
-        if not lst: return 0, "NORMAL"
-        rng = float(lst[0][2]) - float(lst[0][3])
-        if rng > 60: return rng, "VOLATILE"
-        if rng < 20: return rng, "CALM"
-        return rng, "NORMAL"
+        r = bybit_get("/v5/market/orderbook", {"category": "spot", "symbol": sym, "limit": "1"})
+        b = float(r["result"]["b"][0][0]); a = float(r["result"]["a"][0][0])
+        mid = (a + b) / 2
+        return (a - b) / mid if mid > 0 else 0.001
     except Exception:
-        return 0, "NORMAL"
-
-def get_trend_5m(sym):
-    try:
-        r = bybit_get("/v5/market/kline", {"category": "spot", "symbol": sym, "interval": "1", "limit": "5"})
-        lst = r.get("result", {}).get("list", [])
-        if len(lst) < 2: return "FLAT", 0.0
-        diff = float(lst[0][4]) - float(lst[-1][4])
-        if diff > 8: return "LONG", diff
-        if diff < -8: return "SHORT", diff
-        return "FLAT", diff
-    except Exception:
-        return "FLAT", 0.0
+        return 0.001
 
 def has_open_futures():
     try:
@@ -117,27 +114,7 @@ def has_open_futures():
     except Exception:
         return False
 
-# ---------- DATA ENGINE - MAIN PY VERSION ----------
-# Full News/Pile-Up version go inside your data_engine.py later.
-# This na light version so MAIN PY fit run alone.
-def data_engine(price, avg_price, trend, trend_diff, rng, regime, balance, total_qty):
-    hour = datetime.datetime.now(datetime.timezone.utc).hour + 1
-    session, boost = "ASIA", 0
-    if 9 <= hour < 13: session, boost = "LONDON", 10
-    elif 14 <= hour < 19: session, boost = "NEW_YORK", 15
-    news_mode = (regime == "VOLATILE" and rng > 60)
-    cfg_tp1 = 0  # TP check dey for main loop per-coin
-    if total_qty > 0 and avg_price > 0:
-        up = price - avg_price
-        # TP check dey handled in loop with per-coin TP, this na signal only
-        pass
-    if trend == "SHORT":
-        return "WAIT_SHORT", 55 + boost, f"SHORT {trend_diff:.2f} | {session} News={news_mode}"
-    if trend == "LONG":
-        return "BUY", min(95, 85 + boost), f"LONG {trend_diff:.2f} | {session} Range {rng:.0f} {regime} News={news_mode}"
-    return "BUY", 70 + boost, f"FLAT | {session} Range {rng:.0f} {regime} News={news_mode}"
-
-# ---------- ORDERS - DYNAMIC QTY ----------
+# ---------- ORDERS - OLD, KEPT ----------
 def ceil_qty(qty, base_prec):
     if base_prec >= 1: return math.ceil(qty)
     dec = -int(math.floor(math.log10(base_prec)))
@@ -162,14 +139,13 @@ def spot_buy(sym, usdt_amount):
     if str(r.get("retCode")) != "0":
         log(f"[BUY FAILED] {sym} ${usdt_amount:.2f} qty {qty} resp={str(r)[:250]}")
         return False
-    log(f"[BUY] {sym} ${usdt_amount:.2f} -> {qty} @ ~{price:.2f}")
+    log(f"[BUY] {sym} ${usdt_amount:.2f} -> {qty} @ ~{price:.4f}")
     return True
 
 def spot_sell_qty(sym, qty_to_sell):
     rule = RULES[sym]
     qty = floor_qty(qty_to_sell, rule["base_prec"])
     if qty <= 0: return False
-    # If sell value < min, sell ALL if we get coin balance small - handled in loop
     r = bybit_post("/v5/order/create", {"category": "spot", "symbol": sym, "side": "Sell", "orderType": "Market", "qty": str(qty)})
     if str(r.get("retCode")) != "0":
         log(f"[SELL FAILED] {sym} {qty} resp={str(r)[:250]}")
@@ -177,7 +153,7 @@ def spot_sell_qty(sym, qty_to_sell):
     log(f"[SELL] {sym} {qty} sold")
     return True
 
-# ---------- KEEP-ALIVE ----------
+# ---------- KEEP-ALIVE - OLD, KEPT ----------
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
@@ -191,130 +167,156 @@ def ping():
         time.sleep(60)
 threading.Thread(target=ping, daemon=True).start()
 
-# ---------- STATE PER COIN ----------
-# state[sym] = {avg, total_qty, total_spent, last_buy, tp1_done, last_tp_time}
+# ---------- STATE - OLD, KEPT ----------
 STATE = {s: {"avg": 0.0, "qty": 0.0, "spent": 0.0, "last_buy": 0.0, "tp1_done": False, "last_tp": 0.0} for s in SYMBOLS}
-
 def reset_state(sym):
     STATE[sym] = {"avg": 0.0, "qty": 0.0, "spent": 0.0, "last_buy": 0.0, "tp1_done": False, "last_tp": STATE[sym]["last_tp"]}
 
-BAL = usdt_bal()
-log(f"START MULTI V5 Bal ${BAL:.2f} | 11 PAIRS SPOT | Need ${TOTAL_NEED:.2f} to trade ALL | No Max Trade / No Max Loss / No Max DCA | Seamless")
+# NEW: Daily profit tracking
+DAY_PROFIT = 0.0; DAY_TRADES = 0; DAY_FEES = 0.0; CUR_DAY = datetime.datetime.now().day
 
-# ---------- MAIN LOOP - SEAMLESS, NO MAX ----------
+BAL = usdt_bal()
+log(f"START MULTI V6 Bal ${BAL:.2f} | 11 PAIRS SPOT | Need ${TOTAL_NEED:.2f} to trade ALL | No Max Trade / No Max Loss / No Max DCA | Enter 60% / Reserve 40% DCA | TP% + Spread + Fee | One coin/cycle, re-enter if still best | Cooldown 60s | Data Engine V19.4 No Flip")
+
+# ---------- MAIN LOOP - NEW: ONE COIN PER CYCLE, RE-ENTER IF STILL BEST ----------
 while True:
     try:
         if env("PAUSE_BOT") == "1":
             time.sleep(POLL_SEC); continue
+        # NEW: Daily reset
+        today = datetime.datetime.now().day
+        if today != CUR_DAY:
+            log(f"[DAILY PROFIT] Yesterday Profit ${DAY_PROFIT:.2f} Trades {DAY_TRADES} Fees ${DAY_FEES:.2f}")
+            CUR_DAY = today; DAY_PROFIT = 0; DAY_TRADES = 0; DAY_FEES = 0
         BAL = usdt_bal()
         in_futures = has_open_futures()
+        remaining = BAL  # NEW: track remaining - fix 170131, no spend same money twice
 
-        # How much per coin? Dynamic - grows when balance grows
-        # If balance small, share small, but must still >= min for accessible ones
-        # Example: $22 balance, 11 coins, min $2 each -> share $2 each, buy all
-        # Example: $15 balance, need $22 -> buy top ones wey fit, queue rest
-        share = BAL / len(SYMBOLS) if BAL > 0 else 0
-
-        for sym in SYMBOLS:  # Priority order already
-            cfg = CFG[sym]
-            rule = RULES[sym]
+        # NEW: Score all 11 via REAL Data Engine, pick BEST one this cycle.
+        # If same coin still best after TP + 60s cooldown, e go pick am again - NO force next coin.
+        scored = []
+        for sym in SYMBOLS:
             st = STATE[sym]
-            coin = cfg["coin"]
+            if in_futures and st["qty"] == 0: continue
+            if time.time() - st["last_tp"] < COOLDOWN_AFTER_TP and st["last_tp"] != 0: continue
             price = get_price(sym)
             if price == 0: continue
-            held = coin_bal(coin)
+            # Use Data Engine V19.4 - NO flip inside
+            try:
+                _, candles = get_price_and_candles(sym)
+                sig = get_signal(price, candles, symbol=sym)
+            except Exception as e:
+                log(f"[SIG-FAIL] {sym} {e}"); continue
+            direction = sig.get("direction", "NONE")
+            cert = sig.get("cert", 0)
+            # Map Data Engine direction -> Main decision
+            # LONG = BUY, SHORT = WAIT_SHORT, NONE = WAIT
+            # Sweep / Trap na bonus: if trap_dir == LONG, boost conf
+            trap_dir = sig.get("trap_dir", "NONE"); trap_mode = sig.get("trap_mode", "NONE")
+            sweep_done = sig.get("sweep_done", False); sweep_dir = sig.get("sweep_dir", "NONE")
+            if sweep_done and sweep_dir in ("LONG", "SHORT"):
+                direction = sweep_dir; cert = 85.0
+            elif trap_mode in ("SWEEP", "HUNTER", "PILE") and trap_dir in ("LONG", "SHORT"):
+                direction = trap_dir; cert = max(cert, 75)
+            # NO FLIP: we never reverse direction here. Direction na final.
+            decision = "BUY" if direction == "LONG" else "WAIT_SHORT" if direction == "SHORT" else "WAIT"
+            reason = f"{direction} Cert {cert}% Hunt {sig.get('hunt_dir')} {sig.get('hunt_score')}/9 {sig.get('hunt_label')} Trap {trap_mode}:{trap_dir} Sweep {sweep_dir} RSI {sig.get('rsi')} FNG {sig.get('fng')} Macro {sig.get('macro_bias')} | {'; '.join(sig.get('reasons', [])[:3])}"
+            scored.append((cert, sym, price, decision, reason, sig))
+        if not scored:
+            log("[WAIT] All coins in cooldown / futures active")
+            time.sleep(POLL_SEC); continue
+        scored.sort(key=lambda x: x[0], reverse=True)
+        conf, sym, price, decision, reason, sig = scored[0]
+        cfg = CFG[sym]; rule = RULES[sym]; st = STATE[sym]; coin = cfg["coin"]; held = coin_bal(coin)
 
-            # Sync state with real wallet
-            if held >= rule["base_prec"] and st["qty"] == 0:
-                st["avg"] = price; st["qty"] = held; st["spent"] = held * price; st["last_buy"] = price; st["tp1_done"] = False
-            if held < rule["base_prec"] and st["qty"] > 0:
-                reset_state(sym); st = STATE[sym]
+        # Sync state - OLD, KEPT
+        if held >= rule["base_prec"] and st["qty"] == 0:
+            st["avg"] = price; st["qty"] = held; st["spent"] = held * price; st["last_buy"] = price; st["tp1_done"] = False
+        if held < rule["base_prec"] and st["qty"] > 0:
+            reset_state(sym); st = STATE[sym]
 
-            if in_futures and st["qty"] == 0:
-                continue
-            if time.time() - st["last_tp"] < COOLDOWN_AFTER_TP and st["last_tp"] != 0:
-                continue
+        # NEW: Adaptive TP = Base % + Spread + Fee. Spread NO hide.
+        spread = get_spread_pct(sym)
+        tp1_needed_pct = TP1_PCT + spread + FEE_PCT + 0.0005
+        tp2_needed_pct = TP2_PCT + spread + FEE_PCT + 0.0005
+        log(f"[PICK] {sym} Conf {conf}% {decision} | {reason} | Spread {spread*100:.3f}% -> TP1 {tp1_needed_pct*100:.3f}% / ${cfg['tp1']} TP2 {tp2_needed_pct*100:.3f}% / ${cfg['tp2']} | Bal ${BAL:.2f}")
 
-            rng, regime = get_range_1h(sym)
-            trend, tdiff = get_trend_5m(sym)
-            decision, conf, reason = data_engine(price, st["avg"], trend, tdiff, rng, regime, BAL, st["qty"])
-            # Re-check TP with per-coin TP values
-            if st["qty"] > 0 and st["avg"] > 0:
-                up = price - st["avg"]
-                if up >= cfg["tp2"]:
-                    decision = "TP2"
-                elif up >= cfg["tp1"]:
-                    decision = "TP1"
-                log(f"[DATA] {sym} {decision} Conf {conf}% | {reason} | Up +${up:.4f} Avg {st['avg']:.4f} Price {price:.4f}")
-
-                if decision == "TP2":
-                    # No max loss check: only sell if profit > fee, else hold
-                    fee = st["spent"] * 0.002
-                    if up * st["qty"] < fee:
-                        log(f"[HOLD TP2] {sym} profit ${up*st['qty']:.4f} < fee ${fee:.4f} - hold, no sell at loss")
-                        continue
-                    if spot_sell_qty(sym, held):
-                        reset_state(sym); STATE[sym]["last_tp"] = time.time()
-                elif decision == "TP1" and not st["tp1_done"]:
-                    # Fee check - Pile-Up Hunter rule: TP must pass fee + $0.01
-                    fee = st["spent"] * 0.002
-                    profit_50 = (up * st["qty"] * 0.5)
-                    if profit_50 < fee + 0.01:
-                        log(f"[HOLD TP1] {sym} 50% profit ${profit_50:.4f} < fee+0.01 ${fee+0.01:.4f} - hold for TP2")
-                        continue
-                    sell_qty = st["qty"] * 0.5
-                    if st["qty"] - sell_qty < rule["base_prec"] or sell_qty * price < rule["min_amt"]:
-                        sell_qty = st["qty"]
-                        log(f"[TP1 PATCH] {sym} sell ALL - 50% below min")
-                    before = held
-                    if spot_sell_qty(sym, sell_qty):
-                        time.sleep(2)
-                        after = coin_bal(coin)
-                        sold = max(0, before - after)
-                        if sold > 0:
-                            if sold >= st["qty"] - 0.0001:
-                                reset_state(sym); STATE[sym]["last_tp"] = time.time()
-                            else:
-                                st["qty"] -= sold; st["spent"] = st["qty"] * st["avg"]; st["tp1_done"] = True
-                elif st["last_buy"] > 0 and price <= st["last_buy"] - cfg["dca_drop"]:
-                    # DCA - NO MAX, seamless - use dynamic share, but must >= min
-                    use = max(share, rule["min_amt"])
-                    if BAL < rule["min_amt"]:
-                        log(f"[SKIP DCA] {sym} Bal ${BAL:.2f} < min ${rule['min_amt']:.2f} - queue, go next coin")
-                        continue
-                    # If balance small, use what we get, no overspend: cap use to BAL
-                    use = min(use, BAL)
-                    if use < rule["min_amt"]: continue
-                    if decision == "BUY" or trend != "SHORT":
-                        before = held
-                        if spot_buy(sym, use):
-                            time.sleep(2); after = coin_bal(coin); bought = max(0, after - before)
-                            if bought > 0:
-                                st["spent"] += use; st["qty"] += bought; st["avg"] = st["spent"] / st["qty"]; st["last_buy"] = price; st["tp1_done"] = False
-                                log(f"[DCA] {sym} Fell ${cfg['dca_drop']} Bought ${use:.2f} @ {price:.4f} Avg {st['avg']:.4f} - NO MAX")
-                else:
-                    log(f"[HOLD] {sym} Avg {st['avg']:.4f} Price {price:.4f} Up +${up:.4f} Next DCA {st['last_buy']-cfg['dca_drop']:.4f} TP1 {st['avg']+cfg['tp1']:.4f}")
-                continue
-
-            # NO POSITION - ENTER - Accessible ones only if balance fit
-            if decision == "BUY" and conf >= 60:
-                # Priority: if BAL < min, skip this coin, try next cheaper coin
-                if BAL < rule["min_amt"]:
-                    log(f"[SKIP ENTER] {sym} Bal ${BAL:.2f} < min ${rule['min_amt']:.2f} - using money for accessible ones, queue this")
-                    continue
-                use = max(share, rule["min_amt"])
-                use = min(use, BAL)  # No overspend
-                if use < rule["min_amt"]: continue
+        if st["qty"] > 0 and st["avg"] > 0:
+            up = price - st["avg"]
+            up_pct = up / st["avg"] if st["avg"] > 0 else 0
+            up_usd = up * st["qty"]
+            # TP if EITHER your OLD $ TP OR NEW % TP hit - OLD $ TP still dey
+            if up >= cfg["tp2"] or up_pct >= tp2_needed_pct:
+                decision = "TP2"
+            elif up >= cfg["tp1"] or up_pct >= tp1_needed_pct:
+                decision = "TP1"
+            log(f"[DATA] {sym} {decision} Conf {conf}% | {reason} | Up +${up:.4f} ({up_pct*100:.3f}%) Avg {st['avg']:.4f} Price {price:.4f}")
+            if decision == "TP2":
+                fee = st["spent"] * FEE_PCT
+                if up_usd < fee + 0.01:
+                    log(f"[HOLD TP2] {sym} profit ${up_usd:.4f} < fee+0.01 ${fee+0.01:.4f} - hold, no sell at loss"); time.sleep(POLL_SEC); continue
+                if spot_sell_qty(sym, held):
+                    DAY_PROFIT += up_usd - fee; DAY_TRADES += 1; DAY_FEES += fee
+                    reset_state(sym); STATE[sym]["last_tp"] = time.time()
+                    log(f"[TP2 DONE] {sym} Profit ${up_usd-fee:.2f} | Day ${DAY_PROFIT:.2f} | Cooldown 60s, fit re-enter if still best")
+            elif decision == "TP1" and not st["tp1_done"]:
+                fee = st["spent"] * FEE_PCT
+                profit_50 = up_usd * 0.5
+                if profit_50 < fee + 0.01:
+                    log(f"[HOLD TP1] {sym} 50% profit ${profit_50:.4f} < fee+0.01 ${fee+0.01:.4f} - hold for TP2"); time.sleep(POLL_SEC); continue
+                sell_qty = st["qty"] * 0.5
+                if st["qty"] - sell_qty < rule["base_prec"] or sell_qty * price < rule["min_amt"]:
+                    sell_qty = st["qty"]; log(f"[TP1 PATCH] {sym} sell ALL - 50% below min")
                 before = held
-                if spot_buy(sym, use):
-                    time.sleep(2); after = coin_bal(coin); bought = max(0, after - before)
-                    if bought > 0:
-                        st["spent"] += use; st["qty"] += bought; st["avg"] = st["spent"]/st["qty"] if st["qty"]>0 else price; st["last_buy"] = price
-                        log(f"[ENTER] {sym} BUY Conf {conf}% ${use:.2f} @ {price:.4f} Avg {st['avg']:.4f}")
-            elif decision == "WAIT_SHORT":
-                log(f"[WAIT] {sym} WAIT_SHORT | Price {price:.4f} Bal ${BAL:.2f}")
+                if spot_sell_qty(sym, sell_qty):
+                    time.sleep(2); after = coin_bal(coin); sold = max(0, before - after)
+                    if sold > 0:
+                        DAY_PROFIT += profit_50 - fee * 0.5; DAY_TRADES += 1
+                        if sold >= st["qty"] - 0.0001:
+                            reset_state(sym); STATE[sym]["last_tp"] = time.time()
+                        else:
+                            st["qty"] -= sold; st["spent"] = st["qty"] * st["avg"]; st["tp1_done"] = True
+            elif st["last_buy"] > 0 and (price <= st["last_buy"] - cfg["dca_drop"] or price <= st["last_buy"] * (1 - DCA_PCT)):
+                # DCA - OLD logic + NEW 40% reserve cap
+                if remaining < rule["min_amt"]:
+                    log(f"[SKIP DCA] {sym} Bal ${remaining:.2f} < min ${rule['min_amt']:.2f} - queue"); time.sleep(POLL_SEC); continue
+                reserve = remaining * 0.40
+                use = max(rule["min_amt"] * 1.05, reserve / len(SYMBOLS))
+                use = min(use, remaining)
+                if use < rule["min_amt"]:
+                    time.sleep(POLL_SEC); continue
+                if decision == "BUY" or decision in ("TP1", "TP2"):
+                    before = held
+                    if spot_buy(sym, use):
+                        remaining -= use
+                        time.sleep(2); after = coin_bal(coin); bought = max(0, after - before)
+                        if bought > 0:
+                            st["spent"] += use; st["qty"] += bought; st["avg"] = st["spent"] / st["qty"]; st["last_buy"] = price; st["tp1_done"] = False
+                            log(f"[DCA] {sym} Bought ${use:.2f} @ {price:.4f} Avg {st['avg']:.4f} - NO MAX | Remaining ${remaining:.2f}")
             else:
-                log(f"[WAIT] {sym} Conf {conf}% Bal ${BAL:.2f} Price {price:.4f} Decision {decision}")
+                log(f"[HOLD] {sym} Avg {st['avg']:.4f} Price {price:.4f} Up +${up:.4f} Next DCA {st['last_buy']-cfg['dca_drop']:.4f} / -0.8% TP1 {st['avg']+cfg['tp1']:.4f} / {tp1_needed_pct*100:.3f}%")
+            time.sleep(POLL_SEC); continue
+
+        # NO POSITION - ENTER BEST ONE ONLY - OLD + NEW 60%
+        if decision == "BUY" and conf >= 60:
+            if remaining < rule["min_amt"]:
+                log(f"[SKIP ENTER] {sym} Bal ${remaining:.2f} < min ${rule['min_amt']:.2f} - queue, accessible ones first"); time.sleep(POLL_SEC); continue
+            enter_budget = remaining * ENTER_PCT
+            use = max(rule["min_amt"] * 1.05, enter_budget / len(SYMBOLS))
+            use = min(use, remaining)
+            if use < rule["min_amt"]:
+                time.sleep(POLL_SEC); continue
+            before = held
+            if spot_buy(sym, use):
+                remaining -= use
+                time.sleep(2); after = coin_bal(coin); bought = max(0, after - before)
+                if bought > 0:
+                    st["spent"] += use; st["qty"] += bought; st["avg"] = st["spent"] / st["qty"] if st["qty"] > 0 else price; st["last_buy"] = price
+                    log(f"[ENTER] {sym} BUY Conf {conf}% ${use:.2f} @ {price:.4f} Avg {st['avg']:.4f} | Reserve 40% left ${remaining:.2f} for DCA")
+        elif decision == "WAIT_SHORT":
+            log(f"[WAIT] {sym} WAIT_SHORT | Price {price:.4f} Bal ${BAL:.2f} | {reason}")
+        else:
+            log(f"[WAIT] {sym} Conf {conf}% Bal ${BAL:.2f} Price {price:.4f} Decision {decision} | {reason}")
         time.sleep(POLL_SEC)
     except Exception as e:
         log(f"[ERR] {e}"); traceback.print_exc(); time.sleep(POLL_SEC)
