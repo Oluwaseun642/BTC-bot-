@@ -1,7 +1,7 @@
-# MAIN V6.5.1 PATCHED - HANDS ONLY - SPOT ONLY - Brain = data_engine V20.2
+# MAIN V6.6 PATCHED - HANDS ONLY - SPOT ONLY - Brain = data_engine V20.3
 # 11 coins: XAUT BTC ETH SUI SOL BNB XRP LINK HYPE AVAX DOGE
 # TP % only. Fee guard from brain. No futures, no flip, no hard-coded price/news.
-# FIX: FLOOR qty, use 98% of balance, never try buy pass balance. No ceil/min+0.5 force.
+# FIX V6.6: 98% ONCE + FLOOR + Dust-fix, 3-Eyes separate WORLD/HUNTER/SWEEP, no max(cert,60), no cert=85
 import os, time, threading, traceback, datetime, math, requests
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from bybit_client import bybit_get, bybit_post
@@ -13,11 +13,10 @@ COIN = {s: s.replace("USDT","") for s in COINS}
 POLL, COOLDOWN, MAX_OPEN = 5, 30, 3
 TP1_PCT, TP2_PCT, DCA_PCT, FEE_PCT = 0.005, 0.01, 0.008, 0.002
 RULES, LAST_PRICE = {}, {}
-STATE = {s: {"avg": 0, "qty": 0, "spent": 0, "last_buy": 0, "tp1_done": False, "last_tp": 0} for s in COINS}
+STATE = {s: {"avg": 0, "qty": 0, "spent": 0, "last_buy": 0, "tp1_done": False, "last_tp": 0, "enter_by": ""} for s in COINS}
 DAY_PROFIT, DAY_TRADES, CUR_DAY, LAST_MIN_LOG = 0, 0, datetime.datetime.now().day, 0
 
 def bal(coin="USDT"):
-    # FIX: walletBalance first - availableToWithdraw fit hold money for open order
     try:
         r = bybit_get("/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": coin})
         c = r["result"]["list"][0]["coin"][0]
@@ -30,7 +29,7 @@ def sync_mins():
         try:
             r = bybit_get("/v5/market/instruments-info", {"category": "spot", "symbol": s}); it = r["result"]["list"][0]; lot = it["lotSizeFilter"]
             RULES[s] = {"min_amt": float(lot["minOrderAmt"]), "base_prec": float(lot["basePrecision"]), "tick": float(it["priceFilter"]["tickSize"])}
-        except Exception: RULES[s] = {"min_amt": 5.0, "base_prec": 0.001, "tick": 0.01}  # fallback only if Bybit fail, live value go replace am next sync
+        except Exception: RULES[s] = {"min_amt": 5.0, "base_prec": 0.001, "tick": 0.01}
         tot += RULES[s]["min_amt"]
     b = bal(); log(f"[MIN] Total need ${tot:.2f} | You get ${b:.2f} | Add ${max(0, tot-b):.2f} to trade ALL 11")
     for s in COINS:
@@ -53,8 +52,12 @@ def round_qty(qty, prec, up=False):
 def spot_buy(sym, amt):
     rule = RULES[sym]; price = get_price(sym)
     if price <= 0 or amt < rule["min_amt"]: log(f"[SKIP-BUY] {sym} ${amt:.2f} < min ${rule['min_amt']:.2f}"); return False
-    # FIX: FLOOR + 98% - never ceil pass balance, never force min+0.5
-    qty = round_qty((amt * 0.98) / price, rule["base_prec"], False)
+    # FIX: 98% already cut for Enter/DCA. Here FLOOR only, no second 98%.
+    qty = round_qty(amt / price, rule["base_prec"], False)
+    # DUST-FIX: floor drop just below min by <$0.20, add 1 step to pass min
+    if qty * price < rule["min_amt"] and qty * price > rule["min_amt"] - 0.20:
+        qty = round_qty(qty + rule["base_prec"], rule["base_prec"], False)
+        log(f"[DUST-FIX] {sym} bump qty to {qty} value ${qty*price:.2f} to pass min")
     if qty <= 0 or qty * price < rule["min_amt"]:
         log(f"[SKIP-BUY] {sym} qty value ${qty*price:.2f} < min ${rule['min_amt']:.2f} - no force am"); return False
     r = bybit_post("/v5/order/create", {"category": "spot", "symbol": sym, "side": "Buy", "orderType": "Market", "qty": str(qty)})
@@ -72,6 +75,22 @@ def tp_needs(sig):
     sp = (sig.get("spread_pct") or 0.05) / 100
     return TP1_PCT + sp + FEE_PCT + 0.0005, TP2_PCT + sp + FEE_PCT + 0.0005
 
+def decide_eyes(sig):
+    # 3-EYES SEPARATE - ONLY place where enter decision dey. No duplicate, no boost, no lie.
+    world_cert = sig.get("world_cert", sig.get("cert", 0))
+    world_dir = sig.get("direction", "NONE")
+    hunt_score = sig.get("hunt_score", 0); hunt_dir = sig.get("hunt_dir", "NONE")
+    spike = sig.get("vol_spike", False); pile = sig.get("pile_up", 0) + sig.get("pile_down", 0)
+    sweep_done = sig.get("sweep_done", False); sweep_dir = sig.get("sweep_dir", "NONE")
+    sweep_ready = sweep_done and sweep_dir == "LONG"
+    hunt_ready = hunt_score >= 6 and hunt_dir == "LONG" and (spike or pile >= 2)
+    world_ready = world_cert >= 60 and world_dir == "LONG"
+    if sweep_ready: return "LONG", world_cert, world_dir, "SWEEP"
+    if hunt_ready: return "LONG", world_cert, world_dir, f"HUNTER {hunt_score}/9 Spike {spike} Pile {pile}"
+    if world_ready: return "LONG", world_cert, world_dir, "WORLD"
+    if world_dir == "SHORT": return "WAIT_SHORT", world_cert, world_dir, "NONE"
+    return "WAIT", world_cert, world_dir, "NONE"
+
 class H(BaseHTTPRequestHandler):
     def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
     def log_message(self, *a): pass
@@ -85,7 +104,7 @@ def ping():
 threading.Thread(target=ping, daemon=True).start()
 
 TOTAL_NEED = sync_mins()
-log(f"START MAIN V6.5.1 PATCHED Bal ${bal():.2f} | 11 SPOT | Need ${TOTAL_NEED:.2f} | Max {MAX_OPEN} | Poll {POLL}s | Fee guard ON | FLOOR+98% fix")
+log(f"START MAIN V6.6 Bal ${bal():.2f} | 11 SPOT | Need ${TOTAL_NEED:.2f} | Max {MAX_OPEN} | Poll {POLL}s | 3-EYES WORLD/HUNTER/SWEEP | FLOOR+98% once")
 
 while True:
     try:
@@ -103,32 +122,28 @@ while True:
             try:
                 _, candles = get_price_and_candles(sym); sig = get_signal(price, candles, symbol=sym)
             except Exception as e: log(f"[SIG-FAIL] {sym} {e}"); continue
-            direction, cert = sig.get("direction", "NONE"), sig.get("cert", 0)
-            trap_dir, trap_mode = sig.get("trap_dir", "NONE"), sig.get("trap_mode", "NONE")
-            sweep_done, sweep_dir = sig.get("sweep_done", False), sig.get("sweep_dir", "NONE")
-            if sweep_done and sweep_dir in ("LONG", "SHORT"): direction, cert = sweep_dir, 85.0
-            elif trap_mode in ("SWEEP", "HUNTER", "PILE") and trap_dir in ("LONG", "SHORT"):
-                direction, cert = trap_dir, max(cert, 60)
-                if trap_mode == "PILE": log(f"[PILE-ALERT] {sym} PILE {trap_dir} Cert {cert}% Spike {sig.get('vol_spike')} {sig.get('vol_ratio')}x")
+            # 3-EYES - ONE call, no max(cert,60), no cert=85
+            decision, world_cert, world_dir, enter_by = decide_eyes(sig)
+            if sig.get("trap_mode") == "PILE" and enter_by != "NONE": log(f"[PILE-ALERT] {sym} PILE {sig.get('trap_dir')} ENTER BY {enter_by} Spike {sig.get('vol_spike')} {sig.get('vol_ratio')}x")
             if not sig.get("trade_ok", False): log(f"[FEE GUARD] {sym} Spread {sig.get('spread_pct')}% Need {sig.get('min_move')}% > TP1 0.5% - SKIP")
-            decision = "BUY" if direction == "LONG" else "WAIT_SHORT" if direction == "SHORT" else "WAIT"
-            reason = f"{direction} Cert {cert}% Hunt {sig.get('hunt_dir')} {sig.get('hunt_score')}/9 Trap {trap_mode}:{trap_dir} Spike {sig.get('vol_spike')} | {'; '.join(sig.get('reasons', [])[:3])}"
-            scored.append((cert, sym, price, decision, reason, sig))
+            reason = f"World {world_cert}% {world_dir} | Hunter {sig.get('hunt_score')}/9 {sig.get('hunt_dir')} Spike {sig.get('vol_spike')} Pile {sig.get('pile_up',0)}/{sig.get('pile_down',0)} | Sweep {sig.get('sweep_done')} {sig.get('sweep_dir')} | ENTER BY {enter_by} | {'; '.join(sig.get('reasons', [])[:3])}"
+            scored.append((world_cert, sym, price, decision, reason, sig, enter_by))
         if not scored: log("[WAIT] All cooldown"); time.sleep(POLL); continue
         scored.sort(key=lambda x: x[0], reverse=True)
+        # JOB 1: Manage held - TP / DCA / HOLD - per coin
         open_count = 0
-        for cert, sym, price, decision, reason, sig in scored:
+        for world_cert, sym, price, decision, reason, sig, enter_by in scored:
             st = STATE[sym]; coin = COIN[sym]; held = bal(coin)
             if held >= RULES[sym]["base_prec"] and st["qty"] == 0: st.update({"avg": price, "qty": held, "spent": held * price, "last_buy": price, "tp1_done": False})
-            if held < RULES[sym]["base_prec"] and st["qty"] > 0: STATE[sym] = {"avg": 0, "qty": 0, "spent": 0, "last_buy": 0, "tp1_done": False, "last_tp": st["last_tp"]}; continue
+            if held < RULES[sym]["base_prec"] and st["qty"] > 0: STATE[sym] = {"avg": 0, "qty": 0, "spent": 0, "last_buy": 0, "tp1_done": False, "last_tp": st["last_tp"], "enter_by": ""}; continue
             if st["qty"] <= 0 or st["avg"] <= 0: continue
             open_count += 1; tp1_need, tp2_need = tp_needs(sig)
             up_pct = (price - st["avg"]) / st["avg"]; up_usd = (price - st["avg"]) * st["qty"]
-            log(f"[DATA] {sym} {decision} Conf {cert}% | {reason} | Up {up_pct*100:.3f}% Avg {st['avg']:.4f} Price {price:.4f}")
+            log(f"[DATA] {sym} {decision} World {world_cert}% ENTER BY {st.get('enter_by','')} | {reason} | Up {up_pct*100:.3f}% Avg {st['avg']:.4f} Price {price:.4f}")
             if up_pct >= tp2_need:
                 fee = st["spent"] * FEE_PCT
                 if up_usd < fee + 0.01: log(f"[HOLD TP2] {sym} profit ${up_usd:.4f} < fee - hold"); continue
-                if spot_sell(sym, held): DAY_PROFIT += up_usd - fee; DAY_TRADES += 1; STATE[sym] = {"avg": 0, "qty": 0, "spent": 0, "last_buy": 0, "tp1_done": False, "last_tp": time.time()}; remaining += held * price; log(f"[TP2 DONE] {sym} Profit ${up_usd-fee:.2f} Day ${DAY_PROFIT:.2f}")
+                if spot_sell(sym, held): DAY_PROFIT += up_usd - fee; DAY_TRADES += 1; STATE[sym] = {"avg": 0, "qty": 0, "spent": 0, "last_buy": 0, "tp1_done": False, "last_tp": time.time(), "enter_by": ""}; remaining += held * price; log(f"[TP2 DONE] {sym} Profit ${up_usd-fee:.2f} Day ${DAY_PROFIT:.2f}")
             elif up_pct >= tp1_need and not st["tp1_done"]:
                 fee = st["spent"] * FEE_PCT; profit_50 = up_usd * 0.5
                 if profit_50 < fee + 0.01: log(f"[HOLD TP1] {sym} 50% ${profit_50:.4f} < fee - hold for TP2"); continue
@@ -139,10 +154,9 @@ while True:
                     time.sleep(2); after = bal(coin); sold = max(0, before - after)
                     if sold > 0:
                         DAY_PROFIT += profit_50 - fee * 0.5; DAY_TRADES += 1; remaining += sold * price
-                        if sold >= st["qty"] - 0.0001: STATE[sym] = {"avg": 0, "qty": 0, "spent": 0, "last_buy": 0, "tp1_done": False, "last_tp": time.time()}
+                        if sold >= st["qty"] - 0.0001: STATE[sym] = {"avg": 0, "qty": 0, "spent": 0, "last_buy": 0, "tp1_done": False, "last_tp": time.time(), "enter_by": ""}
                         else: st["qty"] -= sold; st["spent"] = st["qty"] * st["avg"]; st["tp1_done"] = True
             elif st["last_buy"] > 0 and price <= st["last_buy"] * (1 - DCA_PCT):
-                # FIX DCA: check min*1.02 first, use 98%, never min*1.05
                 if remaining < RULES[sym]["min_amt"] * 1.02: log(f"[SKIP DCA] {sym} Bal ${remaining:.2f} < min*1.02"); continue
                 use = remaining * 0.98
                 if use < RULES[sym]["min_amt"]: continue
@@ -151,28 +165,28 @@ while True:
                     remaining -= use; time.sleep(2); after = bal(coin); bought = max(0, after - before)
                     if bought > 0: st["spent"] += use; st["qty"] += bought; st["avg"] = st["spent"] / st["qty"]; st["last_buy"] = price; st["tp1_done"] = False; log(f"[DCA] {sym} ${use:.2f} Avg {st['avg']:.4f} Rem ${remaining:.2f}")
             else: log(f"[HOLD] {sym} Avg {st['avg']:.4f} Price {price:.4f} Up {up_pct*100:.3f}% Next DCA {st['last_buy']*(1-DCA_PCT):.4f} TP1 {tp1_need*100:.3f}%")
+        # JOB 2: Scan ALL unheld
         if open_count < MAX_OPEN:
             entered = False
-            for cert, sym, price, decision, reason, sig in scored:
+            for world_cert, sym, price, decision, reason, sig, enter_by in scored:
                 st = STATE[sym]
                 if st["qty"] > 0: continue
                 if bal(COIN[sym]) >= RULES[sym]["base_prec"]: continue
                 tp1_need, tp2_need = tp_needs(sig)
-                log(f"[PICK] {sym} Conf {cert}% {decision} | {reason} | Spread {sig.get('spread_pct')}% Need {sig.get('min_move')}% TP1 {tp1_need*100:.3f}% TP2 {tp2_need*100:.3f}% | Bal ${BAL:.2f} Open {open_count}/{MAX_OPEN}")
+                log(f"[PICK] {sym} World {world_cert}% {decision} | {reason} | Spread {sig.get('spread_pct')}% Need {sig.get('min_move')}% TP1 {tp1_need*100:.3f}% TP2 {tp2_need*100:.3f}% | Bal ${BAL:.2f} Open {open_count}/{MAX_OPEN}")
                 if not sig.get("trade_ok", False): log(f"[SKIP FEE] {sym} Spread {sig.get('spread_pct')}% Need {sig.get('min_move')}% > TP1 - SKIP"); continue
-                if decision == "BUY" and cert >= 60:
-                    # FIX ENTER: never try pass balance, use 98%
+                if decision == "LONG" and enter_by != "NONE":
                     if remaining < RULES[sym]["min_amt"] * 1.02: log(f"[SKIP ENTER] {sym} Bal ${remaining:.2f} < min*1.02 ${RULES[sym]['min_amt']*1.02:.2f} - need top-up"); continue
                     use = remaining * 0.98
                     if use < RULES[sym]["min_amt"]: log(f"[SKIP ENTER] {sym} Use ${use:.2f} < min"); continue
                     before = bal(COIN[sym])
                     if spot_buy(sym, use):
                         remaining -= use; time.sleep(2); after = bal(COIN[sym]); bought = max(0, after - before)
-                        if bought > 0: st.update({"spent": st["spent"] + use, "qty": st["qty"] + bought, "avg": (st["spent"] + use) / (st["qty"] + bought) if st["qty"] + bought else price, "last_buy": price}); log(f"[ENTER] {sym} BUY Conf {cert}% ${use:.2f} @ {price:.4f} Rem ${remaining:.2f}"); entered = True
+                        if bought > 0: st.update({"spent": st["spent"] + use, "qty": st["qty"] + bought, "avg": (st["spent"] + use) / (st["qty"] + bought) if st["qty"] + bought else price, "last_buy": price, "enter_by": enter_by}); log(f"[ENTER] {sym} BUY BY {enter_by} World {world_cert}% ${use:.2f} @ {price:.4f} Rem ${remaining:.2f}"); entered = True
                     break
-                elif decision == "WAIT_SHORT": log(f"[SKIP-SHORT] {sym} WAIT_SHORT - try next coin"); continue
-                else: log(f"[SKIP-WAIT] {sym} Conf {cert}% {decision} - try next coin"); continue
-            if not entered: log(f"[WAIT-ALL] No LONG for all 11 now. Awake every 5s. Open {open_count}/{MAX_OPEN}")
+                elif decision == "WAIT_SHORT": log(f"[SKIP-SHORT] {sym} WAIT_SHORT - dump, no buy, try next coin"); continue
+                else: log(f"[SKIP-WAIT] {sym} World {world_cert}% {decision} ENTER BY {enter_by} - try next coin"); continue
+            if not entered: log(f"[WAIT-ALL] No eye strong for all 11 now. Awake every 5s. Open {open_count}/{MAX_OPEN}")
         else: log(f"[WAIT] Max open {MAX_OPEN} - manage held only")
         time.sleep(POLL)
     except Exception as e: log(f"[ERR] {e}"); traceback.print_exc(); time.sleep(POLL)
