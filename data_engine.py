@@ -1,7 +1,8 @@
-# DATA ENGINE V20.3 PATCHED - BRAIN ONLY - LIVE, NO CACHE, NO 0 - SPOT ONLY
+# DATA ENGINE V20.4 PATCHED - BRAIN ONLY - LIVE, NO CACHE, NO 0 - SPOT ONLY
 # Main: get_signal(price, candles, symbol="SUIUSDT")
 # SPOT ONLY: No futures order, no leverage. Fee guard: trade only if pump > fee+spread
 # FIX V20.3: World cert PURE - NO hunter +5/-10, NO gold +5/-5, NO news +5/-5, NO sweep 85% force.
+# FIX V20.4 OPTION A: Hunter per-coin - OB + CVD + Spike + Price for THAT coin. No more 0/9 blind when BTC liq fail.
 # Hunter / Sweep / Gold / News na separate fields. Main 3-Eyes go decide: WORLD / HUNTER / SWEEP.
 import time, requests, csv, io, datetime, re
 try:
@@ -270,21 +271,40 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
         elif R[dk] == "SHORT": sv += 1; rs.append(f"{k} {R[k]}% SHORT")
     if tot == 0: return {"cert": 0, "world_cert": 0, "direction": "NO_DATA", "agree": 0, "price": price, "reasons": ["All world failed - SKIP"], "symbol": symbol, "trade_ok": False}
     direction = "LONG" if lv > sv else "SHORT" if sv > lv else "NONE"; agree = max(lv, sv) if direction != "NONE" else lv
-    # WORLD CERT PURE - vote % only, no boost after this line
     world_cert = round(agree / tot * 100, 1)
     cert = world_cert
-    # Hunter + Volume Spike - SEPARATE, no cert touch
+    # --- HUNTER V20.4 OPTION A - PER-COIN, NO MORE 0/9 BLIND, NO DOUBLE COUNT ---
     spike, spike_ratio = vol_spike(k1)
     sc = 0; hrs = []; dom = L["dom"]; hd = "SHORT" if dom == "HUNT_LONGS_FIRST" else "LONG" if dom == "HUNT_SHORTS_FIRST" else "NONE"
-    if dom != "NONE": sc += 2; hrs.append(f"Liq {dom} +2 [{L['src']}]")
-    if L["total"] > 5000000: sc += 2; hrs.append("Liq >5M +2")
-    elif L["total"] > 2000000: sc += 1; hrs.append("Liq >2M +1")
-    if hd == "SHORT" and O["bias"] == "ASK_WALL_STRONG": sc += 1; hrs.append("Ask +1")
-    if hd == "LONG" and O["bias"] == "BID_WALL_STRONG": sc += 1; hrs.append("Bid +1")
-    if hd == "SHORT" and C["ag"] == "SELL": sc += 1; hrs.append("CVD SELL +1")
-    if hd == "LONG" and C["ag"] == "BUY": sc += 1; hrs.append("CVD BUY +1")
+    if dom != "NONE":
+        sc += 2; hrs.append(f"Liq {dom} +2 [{L['src']}]")
+        if L["total"] > 5000000: sc += 2; hrs.append("Liq >5M +2")
+        elif L["total"] > 2000000: sc += 1; hrs.append("Liq >2M +1")
+    # OB + CVD for THIS coin only - count once, set hd if liq give NONE
+    if O["bias"] == "BID_WALL_STRONG" and C["ag"] == "BUY":
+        sc += 2; hrs.append("OB Bid + CVD BUY +2 - hunters dey stack LONG")
+        if hd == "NONE": hd = "LONG"
+    elif O["bias"] == "ASK_WALL_STRONG" and C["ag"] == "SELL":
+        sc += 2; hrs.append("OB Ask + CVD SELL +2 - hunters dey stack SHORT")
+        if hd == "NONE": hd = "SHORT"
+    else:
+        if O["bias"] == "BID_WALL_STRONG":
+            sc += 1; hrs.append("OB Bid +1")
+            if hd == "NONE": hd = "LONG"
+        if O["bias"] == "ASK_WALL_STRONG":
+            sc += 1; hrs.append("OB Ask +1")
+            if hd == "NONE": hd = "SHORT"
+        if C["ag"] == "BUY":
+            sc += 1; hrs.append("CVD BUY +1")
+            if hd == "NONE": hd = "LONG"
+        if C["ag"] == "SELL":
+            sc += 1; hrs.append("CVD SELL +1")
+            if hd == "NONE": hd = "SHORT"
     if spike and hd == direction and direction != "NONE": sc += 2; hrs.append(f"VOL SPIKE {spike_ratio}x +2 - hunters dey pump")
     elif spike: sc += 1; hrs.append(f"VOL SPIKE {spike_ratio}x +1")
+    if chg5 is not None and hd != "NONE":
+        if hd == "LONG" and chg5 > 0.1: sc += 1; hrs.append(f"Price +{chg5:.2f}% follow hunter +1")
+        if hd == "SHORT" and chg5 < -0.1: sc += 1; hrs.append(f"Price {chg5:.2f}% follow hunter +1")
     tgt = al if hd == "SHORT" else ah if hd == "LONG" else None; dp = abs(price - tgt) / price * 100 if tgt and price else 9999
     if tgt and dp <= 0.5: sc += 2; hrs.append(f"{dp:.2f}% to tgt +2")
     elif tgt and dp <= 1.5: sc += 1; hrs.append(f"{dp:.2f}% to tgt +1")
@@ -293,7 +313,6 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
         if ag >= len(R["ACTIVE"]) and ag > 0: sc += 1; hrs.append("Session hunt +1")
         elif ds >= len(R["ACTIVE"]) and ds > 0: sc -= 1; hrs.append("Session vs hunt -1")
     sc = max(0, min(9, sc)); hlab = "CERTAIN" if sc >= 6 else "TIER2" if sc >= 4 else "MAYBE" if sc >= 3 else "NO_HUNT"
-    # Pile per-coin
     if symbol not in PILE: PILE[symbol] = {"up": 0, "down": 0, "last": 0}
     P = PILE[symbol]; cool = 150 if spike else 300
     if sc >= 3 and dp > 0.5 and time.time() - P["last"] > cool:
@@ -306,18 +325,14 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
         last = k1[-1]
         if last["l"] < al and last["c"] > al: sweep, done = "LONG", True
         elif last["h"] > ah and last["c"] < ah: sweep, done = "SHORT", True
-    # FIX: Sweep NO go force direction/cert to 85% again. Sweep na separate eye for Main.
     if done: rs.append(f"SWEEP DONE {sweep} (no cert boost - Main 3-Eyes go decide)")
-    # FIX: Hunter NO go +5 / -10 again. Log only.
     if hd == direction and direction != "NONE": rs.append("Hunter agree (no +5)")
     elif hd not in ("NONE",) and hd != direction and direction != "NONE": rs.append("Hunter disagree (no -10)")
-    # FIX: GOLD BOSS - log only, no +5 / -5
     gb = "NONE"
     if w.get("GOLD") is not None and chg60 is not None:
         div = w["GOLD"] - chg60; gb = "LONG" if div > 1.5 else "SHORT" if div < -1.5 else "NONE"
         if gb == direction and direction != "NONE": rs.append("GOLD BOSS agree (no +5)")
         elif gb != "NONE" and gb != direction and direction != "NONE": rs.append("GOLD BOSS disagree (no -5)")
-    # FIX: NEWS - log only, no +5 / -5
     if N["dir"] == direction and direction != "NONE": rs.append(f"NEWS {N['dir']} agree (no +5)")
     elif N["dir"] not in ("NONE", "NEUTRAL") and N["dir"] != direction and direction != "NONE": rs.append(f"NEWS {N['dir']} disagree (no -5)")
     if SP is not None:
@@ -329,7 +344,6 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
     elif cert < 75 and sc < 5:
         if P["up"] >= 3: trap_dir, trap_mode = "LONG", "PILE"
         elif P["down"] >= 3: trap_dir, trap_mode = "SHORT", "PILE"
-    # FEE + SPREAD GUARD - per coin live
     spread = O.get("spread_pct") if O.get("spread_pct") is not None else 0.05
     min_move = round(0.2 + spread + 0.1, 3)
     tp1_need = 0.5
