@@ -1,7 +1,7 @@
-# THX MULTI V6.3 - MAIN.PY - HANDS ONLY - SPLIT FROM V5
+# THX MULTI V6.4 - MAIN.PY - HANDS ONLY - SPLIT FROM V5
 # NO brain inside. Brain na data_engine.py V19.4 (No Flip).
-# NO flip. NO dead code.
-# PATCH V6.3: (1) Live price cache - no hardcoded, no $0 ZEC (2) No hold-stupidly - manage ALL held + enter best new
+# NO flip. NO dead code. NO hardcoded SHORT - direction na live from data_engine.
+# PATCH V6.4: (1) JOB2 scan ALL 11, no break on WAIT_SHORT (2) Alive: POLL 5s, Cooldown 30s, catch PILE/HUNTER pump + rapid TP over fees
 import os, time, threading, traceback, datetime, math
 import requests
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -14,7 +14,6 @@ def log(m):
 def env(k, d="0"):
     return os.getenv(k, d)
 
-# ---------- 1. PAIRS ----------
 PRIORITY = [
     ("XAUTUSDT", "XAUT", 12.0, 25.0, 35.0),
     ("BTCUSDT", "BTC", 300.0, 600.0, 800.0),
@@ -31,8 +30,8 @@ PRIORITY = [
 SYMBOLS = [s for s, _, _, _, _ in PRIORITY]
 CFG = {s: {"coin": c, "tp1": t1, "tp2": t2, "dca_drop": d} for s, c, t1, t2, d in PRIORITY}
 
-POLL_SEC = 7
-COOLDOWN_AFTER_TP = 60
+POLL_SEC = 5
+COOLDOWN_AFTER_TP = 30
 ENTER_PCT = 0.60
 TP1_PCT = 0.005
 TP2_PCT = 0.01
@@ -107,7 +106,6 @@ def log_mins_balance():
         log(f"[TOP-UP GUIDE] Balance don reach. Bot go trade ALL 11.")
     return total_need
 
-# ---------- PRICE - V6.3 LIVE + CACHE, NO HARDCODED ----------
 def get_price(sym):
     try:
         r = bybit_get("/v5/market/tickers", {"category": "spot", "symbol": sym})
@@ -195,9 +193,8 @@ def reset_state(sym):
 
 DAY_PROFIT = 0.0; DAY_TRADES = 0; DAY_FEES = 0.0; CUR_DAY = datetime.datetime.now().day
 BAL = usdt_bal()
-log(f"START MULTI V6.3 Bal ${BAL:.2f} | 11 PAIRS SPOT | Need ${TOTAL_NEED:.2f} to trade ALL | Max {MAX_OPEN} open | Live price cache, no $0, no hardcoded | Manage ALL held + Enter best new | Data Engine V19.4 No Flip")
+log(f"START MULTI V6.4 Bal ${BAL:.2f} | 11 PAIRS SPOT | Need ${TOTAL_NEED:.2f} to trade ALL | Max {MAX_OPEN} open | POLL 5s | Cooldown 30s | Scan ALL 11, no break on SHORT | PILE/HUNTER awake + Rapid TP over fees | Data Engine V19.4 No Flip")
 
-# ---------- MAIN LOOP V6.3 ----------
 while True:
     try:
         if env("PAUSE_BOT") == "1":
@@ -233,6 +230,8 @@ while True:
                 direction = sweep_dir; cert = 85.0
             elif trap_mode in ("SWEEP", "HUNTER", "PILE") and trap_dir in ("LONG", "SHORT"):
                 direction = trap_dir; cert = max(cert, 75)
+                if trap_mode == "PILE":
+                    log(f"[PILE-ALERT] {sym} PILE {trap_dir} Cert {cert}% - pile-uppers pumping, awake!")
             decision = "BUY" if direction == "LONG" else "WAIT_SHORT" if direction == "SHORT" else "WAIT"
             reason = f"{direction} Cert {cert}% Hunt {sig.get('hunt_dir')} {sig.get('hunt_score')}/9 {sig.get('hunt_label')} Trap {trap_mode}:{trap_dir} Sweep {sweep_dir} RSI {sig.get('rsi')} FNG {sig.get('fng')} Macro {sig.get('macro_bias')} | {'; '.join(sig.get('reasons', [])[:3])}"
             scored.append((cert, sym, price, decision, reason, sig))
@@ -241,7 +240,7 @@ while True:
             time.sleep(POLL_SEC); continue
         scored.sort(key=lambda x: x[0], reverse=True)
 
-        # JOB 1: Manage ALL held - TP / DCA / HOLD
+        # JOB 1: Manage ALL held - TP / DCA / HOLD - every 5s, rapid TP
         open_count = 0
         for cert, sym, price, decision, reason, sig in scored:
             cfg = CFG[sym]; rule = RULES[sym]; st = STATE[sym]; coin = cfg["coin"]; held = coin_bal(coin)
@@ -266,11 +265,11 @@ while True:
             if decision == "TP2":
                 fee = st["spent"] * FEE_PCT
                 if up_usd < fee + 0.01:
-                    log(f"[HOLD TP2] {sym} profit ${up_usd:.4f} < fee+0.01 - hold"); continue
+                    log(f"[HOLD TP2] {sym} profit ${up_usd:.4f} < fee+0.01 - hold, no sell at loss"); continue
                 if spot_sell_qty(sym, held):
                     DAY_PROFIT += up_usd - fee; DAY_TRADES += 1; DAY_FEES += fee
                     reset_state(sym); STATE[sym]["last_tp"] = time.time(); remaining += held * price
-                    log(f"[TP2 DONE] {sym} Profit ${up_usd-fee:.2f} | Day ${DAY_PROFIT:.2f}")
+                    log(f"[TP2 DONE] {sym} Profit ${up_usd-fee:.2f} | Day ${DAY_PROFIT:.2f} | Cooldown 30s, fit re-enter pump")
             elif decision == "TP1" and not st["tp1_done"]:
                 fee = st["spent"] * FEE_PCT
                 profit_50 = up_usd * 0.5
@@ -304,8 +303,9 @@ while True:
             else:
                 log(f"[HOLD] {sym} Avg {st['avg']:.4f} Price {price:.4f} Up +${up:.4f} Next DCA {st['last_buy']-cfg['dca_drop']:.4f} / -0.8% TP1 {st['avg']+cfg['tp1']:.4f} / {tp1_needed_pct*100:.3f}%")
 
-        # JOB 2: Enter BEST NEW coin wey we no hold
+        # JOB 2 V6.4: Scan ALL unheld, no break on SHORT/WAIT. First LONG wins.
         if open_count < MAX_OPEN:
+            entered = False
             for cert, sym, price, decision, reason, sig in scored:
                 st = STATE[sym]
                 if st["qty"] > 0: continue
@@ -317,24 +317,29 @@ while True:
                 log(f"[PICK] {sym} Conf {cert}% {decision} | {reason} | Spread {spread*100:.3f}% -> TP1 {tp1_needed_pct*100:.3f}% / ${cfg['tp1']} TP2 {tp2_needed_pct*100:.3f}% / ${cfg['tp2']} | Bal ${BAL:.2f} | Need ${TOTAL_NEED:.2f} | Add ${max(0, TOTAL_NEED-BAL):.2f} to trade ALL | Open {open_count}/{MAX_OPEN}")
                 if decision == "BUY" and cert >= 60:
                     if remaining < rule["min_amt"]:
-                        log(f"[SKIP ENTER] {sym} Bal ${remaining:.2f} < min ${rule['min_amt']:.2f} - queue"); break
+                        log(f"[SKIP ENTER] {sym} Bal ${remaining:.2f} < min ${rule['min_amt']:.2f} - queue")
+                        continue
                     enter_budget = remaining * ENTER_PCT
                     use = max(rule["min_amt"] * 1.05, enter_budget / len(SYMBOLS))
                     use = min(use, remaining)
-                    if use < rule["min_amt"]: break
+                    if use < rule["min_amt"]:
+                        continue
                     before = held
                     if spot_buy(sym, use):
                         remaining -= use; time.sleep(2); after = coin_bal(coin); bought = max(0, after - before)
                         if bought > 0:
                             st["spent"] += use; st["qty"] += bought; st["avg"] = st["spent"] / st["qty"] if st["qty"] > 0 else price; st["last_buy"] = price
                             log(f"[ENTER] {sym} BUY Conf {cert}% ${use:.2f} @ {price:.4f} Avg {st['avg']:.4f} | Reserve 40% left ${remaining:.2f} for DCA")
+                            entered = True
                     break
                 elif decision == "WAIT_SHORT":
-                    log(f"[WAIT] {sym} WAIT_SHORT | Price {price:.4f} Bal ${BAL:.2f} | {reason} | Open {open_count}/{MAX_OPEN}")
-                    break
+                    log(f"[SKIP-SHORT] {sym} WAIT_SHORT - live brain say SHORT, try next coin")
+                    continue
                 else:
-                    log(f"[WAIT] {sym} Conf {cert}% Bal ${BAL:.2f} Price {price:.4f} Decision {decision} | {reason} | Open {open_count}/{MAX_OPEN}")
-                    break
+                    log(f"[SKIP-WAIT] {sym} Conf {cert}% Decision {decision} - try next coin")
+                    continue
+            if not entered:
+                log(f"[WAIT-ALL] No LONG for all 11 now. Bot dey wait correct, awake every 5s. Open {open_count}/{MAX_OPEN}")
         else:
             log(f"[WAIT] Max open {MAX_OPEN} reached - manage held only, no new enter")
         time.sleep(POLL_SEC)
