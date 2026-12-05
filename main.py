@@ -1,7 +1,8 @@
-# MAIN V6.6 PATCHED - HANDS ONLY - SPOT ONLY - Brain = data_engine V20.3
+# MAIN V6.7 PATCHED - HANDS ONLY - SPOT ONLY - Brain = data_engine V20.4
 # 11 coins: XAUT BTC ETH SUI SOL BNB XRP LINK HYPE AVAX DOGE
 # TP % only. Fee guard from brain. No futures, no flip, no hard-coded price/news.
 # FIX V6.6: 98% ONCE + FLOOR + Dust-fix, 3-Eyes separate WORLD/HUNTER/SWEEP, no max(cert,60), no cert=85
+# FIX V6.7 OPTION A: Hunter 6/9 -> 4/9, Pile 2 -> 1. Still need Spike OR Pile. No blind enter.
 import os, time, threading, traceback, datetime, math, requests
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from bybit_client import bybit_get, bybit_post
@@ -77,13 +78,14 @@ def tp_needs(sig):
 
 def decide_eyes(sig):
     # 3-EYES SEPARATE - ONLY place where enter decision dey. No duplicate, no boost, no lie.
+    # FIX V6.7 OPTION A: Hunter 6/9 -> 4/9, Pile 2 -> 1. Still need Spike OR Pile.
     world_cert = sig.get("world_cert", sig.get("cert", 0))
     world_dir = sig.get("direction", "NONE")
     hunt_score = sig.get("hunt_score", 0); hunt_dir = sig.get("hunt_dir", "NONE")
     spike = sig.get("vol_spike", False); pile = sig.get("pile_up", 0) + sig.get("pile_down", 0)
     sweep_done = sig.get("sweep_done", False); sweep_dir = sig.get("sweep_dir", "NONE")
     sweep_ready = sweep_done and sweep_dir == "LONG"
-    hunt_ready = hunt_score >= 6 and hunt_dir == "LONG" and (spike or pile >= 2)
+    hunt_ready = hunt_score >= 4 and hunt_dir == "LONG" and (spike or pile >= 1)
     world_ready = world_cert >= 60 and world_dir == "LONG"
     if sweep_ready: return "LONG", world_cert, world_dir, "SWEEP"
     if hunt_ready: return "LONG", world_cert, world_dir, f"HUNTER {hunt_score}/9 Spike {spike} Pile {pile}"
@@ -104,7 +106,7 @@ def ping():
 threading.Thread(target=ping, daemon=True).start()
 
 TOTAL_NEED = sync_mins()
-log(f"START MAIN V6.6 Bal ${bal():.2f} | 11 SPOT | Need ${TOTAL_NEED:.2f} | Max {MAX_OPEN} | Poll {POLL}s | 3-EYES WORLD/HUNTER/SWEEP | FLOOR+98% once")
+log(f"START MAIN V6.7 Bal ${bal():.2f} | 11 SPOT | Need ${TOTAL_NEED:.2f} | Max {MAX_OPEN} | Poll {POLL}s | 3-EYES WORLD/HUNTER/SWEEP | FLOOR+98% once")
 
 while True:
     try:
