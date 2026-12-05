@@ -1,388 +1,344 @@
-# DATA ENGINE V19.3 - CLEANED FROM YOUR V19.2 - BRAIN ONLY
-# NO buy, NO sell, NO balance, NO loop, NO Main Py inside.
-# Main.py go call: get_signal(price, candles, symbol="XAUTUSDT")
-# Global brain still BTC-based for world / hunt / macro. Per-coin signal uses symbol.
-import time, requests, csv, io, datetime
+# DATA ENGINE V20.2 SLIM - BRAIN ONLY - LIVE, NO CACHE, NO 0 - SPOT ONLY
+# Main: get_signal(price, candles, symbol="SUIUSDT")
+# SPOT ONLY: No futures order, no leverage. Fee guard: trade only if pump > fee+spread
+import time, requests, csv, io, datetime, re
 try:
     from bybit_client import bybit_get
-except Exception:
-    bybit_get = None
-
-CACHE = {"t": 0, "d": None, "sym": ""}
+except Exception: bybit_get = None
 H = {"User-Agent": "Mozilla/5.0"}
-PILE = {"up": 0, "down": 0, "last": 0}
+PILE, NEWS_MEM = {}, []
+CG = {"BTCUSDT":"bitcoin","ETHUSDT":"ethereum","SOLUSDT":"solana","BNBUSDT":"binancecoin","XRPUSDT":"ripple","DOGEUSDT":"dogecoin","LINKUSDT":"chainlink","AVAXUSDT":"avalanche-2","SUIUSDT":"sui","HYPEUSDT":"hyperliquid","XAUTUSDT":"tether-gold"}
+KR = {"BTCUSDT":"XBTUSD","ETHUSDT":"ETHUSD","SOLUSDT":"SOLUSD","BNBUSDT":"BNBUSD","XRPUSDT":"XRPUSD","DOGEUSDT":"DOGEUSD","LINKUSDT":"LINKUSD","AVAXUSDT":"AVAXUSD","SUIUSDT":"SUIUSD"}
 
-# ---------- HELPERS - ONE VERSION ONLY, NO DUPLICATE ----------
+def _get(u, t=5):
+    for _ in range(2):
+        try:
+            r = requests.get(u, headers=H, timeout=t)
+            if r.status_code == 200: return r.json()
+        except Exception: pass
+    return None
+def _txt(u, t=5):
+    for _ in range(2):
+        try:
+            r = requests.get(u, headers=H, timeout=t)
+            if r.status_code == 200: return r.text
+        except Exception: pass
+    return ""
 def _f(x):
     try:
         if isinstance(x, (list, tuple)):
-            if len(x) == 0:
-                return 0
-            if isinstance(x[0], dict):
-                return float(x[-1].get("c", x[-1].get("close", 0)))
-            # Bybit kline row: [t,o,h,l,c,...] -> close na index 4
-            return float(x[4]) if len(x) >= 5 else float(x[0])
-        if isinstance(x, dict):
-            return float(x.get("c", x.get("close", x.get("price", 0))))
+            if not x: return None
+            if isinstance(x[0], dict): return float(x[-1].get("c", 0))
+            return float(x[4])
+        if isinstance(x, dict): return float(x.get("c", x.get("close", x.get("price", 0))))
         return float(x)
-    except Exception:
-        return 0
+    except Exception: return None
 
-def _get(u, t=5):
-    try:
-        r = requests.get(u, headers=H, timeout=t)
-        return r.json() if r.status_code == 200 else None
-    except Exception:
-        return None
-
-def _safe(f, d=0):
-    try:
-        return f()
-    except Exception:
-        return d
-
-# ---------- PRICE / KLINES - NOW PER SYMBOL ----------
-def price_live(symbol="BTCUSDT"):
-    # Bybit first, Binance, CoinGecko as fallback
-    urls = [
-        f"https://api.bybit.com/v5/market/tickers?category=spot&symbol={symbol}",
-        f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}",
-    ]
-    for u in urls:
+def price_live(s="BTCUSDT"):
+    if bybit_get:
+        for _ in range(3):
+            try:
+                p = float(bybit_get("/v5/market/tickers", {"category": "spot", "symbol": s})["result"]["list"][0]["lastPrice"])
+                if p > 0: return p
+            except Exception: time.sleep(0.3)
+    for u in [f"https://api.bybit.com/v5/market/tickers?category=spot&symbol={s}", f"https://api.binance.com/api/v3/ticker/price?symbol={s}"]:
         d = _get(u)
-        if not d:
-            continue
         try:
-            if "result" in d:
-                return float(d["result"]["list"][0]["lastPrice"])
-            if "price" in d:
-                return float(d["price"])
-        except Exception:
-            continue
-    # Fallback via bybit_client
-    def _ff():
-        return float(bybit_get("/v5/market/tickers", {"category": "spot", "symbol": symbol})["result"]["list"][0]["lastPrice"])
-    return _safe(_ff, 0)
+            p = float(d["result"]["list"][0]["lastPrice"]) if d and "result" in d else float(d["price"]) if d and "price" in d else 0
+            if p > 0: return p
+        except Exception: pass
+    if s in KR:
+        d = _get(f"https://api.kraken.com/0/public/Ticker?pair={KR[s]}")
+        try:
+            p = float(list(d["result"].values())[0]["c"][0])
+            if p > 0: return p
+        except Exception: pass
+    if s in CG:
+        d = _get(f"https://api.coingecko.com/api/v3/simple/price?ids={CG[s]}&vs_currencies=usd")
+        try:
+            p = float(d[CG[s]]["usd"])
+            if p > 0: return p
+        except Exception: pass
+    return None
 
-def klines(symbol="BTCUSDT", tf="1", n=60, category="spot"):
-    def _ff():
-        r = bybit_get("/v5/market/kline", {"category": category, "symbol": symbol, "interval": tf, "limit": n})
-        return [{"o": float(x[1]), "h": float(x[2]), "l": float(x[3]), "c": float(x[4]), "t": int(x[0])} for x in reversed(r["result"]["list"])]
-    return _safe(_ff, [])
+def klines(s="BTCUSDT", tf="1", n=60):
+    # SPOT ONLY - v = volume for spike
+    if bybit_get:
+        try:
+            r = bybit_get("/v5/market/kline", {"category": "spot", "symbol": s, "interval": tf, "limit": n})
+            return [{"o": float(x[1]), "h": float(x[2]), "l": float(x[3]), "c": float(x[4]), "t": int(x[0]), "v": float(x[5]) if len(x) > 5 else 0} for x in reversed(r["result"]["list"])]
+        except Exception: pass
+    d = _get(f"https://api.binance.com/api/v3/klines?symbol={s}&interval={'1m' if tf=='1' else '15m' if tf=='15' else '1h'}&limit={n}")
+    try: return [{"o": float(x[1]), "h": float(x[2]), "l": float(x[3]), "c": float(x[4]), "t": int(x[0]), "v": float(x[5])} for x in d]
+    except Exception: return []
 
-# ---------- WORLD - 20 MARKETS ----------
-def world_one(y, s):
+def _w1(y, st):
     d = _get(f"https://query1.finance.yahoo.com/v8/finance/chart/{y}")
-    if d:
-        try:
-            m = d["chart"]["result"][0]["meta"]
-            return round((m["regularMarketPrice"] / m["previousClose"] - 1) * 100, 3)
-        except Exception:
-            pass
     try:
-        t = requests.get(f"https://stooq.com/q/l/?s={s}&f=sd2t2ohlcv&h&e=csv", headers=H, timeout=5).text
-        rows = list(csv.DictReader(io.StringIO(t)))
-        if rows and rows[0].get("Close") and rows[0].get("Open"):
-            return round((float(rows[0]["Close"]) / float(rows[0]["Open"]) - 1) * 100, 3)
-    except Exception:
-        pass
-    return 0
-
+        m = d["chart"]["result"][0]["meta"]
+        return round((m["regularMarketPrice"] / m["previousClose"] - 1) * 100, 3)
+    except Exception: pass
+    try:
+        rows = list(csv.DictReader(io.StringIO(requests.get(f"https://stooq.com/q/l/?s={st}&f=sd2t2ohlcv&h&e=csv", headers=H, timeout=5).text)))
+        if rows and float(rows[0]["Open"]) > 0: return round((float(rows[0]["Close"]) / float(rows[0]["Open"]) - 1) * 100, 3)
+    except Exception: pass
+    return None
 def world():
-    return {
-        "DXY": world_one("DX-Y.NYB", "dx.f"), "NQ": world_one("NQ=F", "nq.f"),
-        "SPX": world_one("ES=F", "es.f"), "GOLD": world_one("GC=F", "gc.f"),
-        "JPY": world_one("USDJPY=X", "usdjpy"), "US10Y": world_one("^TNX", "10y.y"),
-        "DOW": world_one("YM=F", "dj.f"), "VIX": world_one("^VIX", "vix"),
-        "OIL": world_one("CL=F", "cl.f"), "SILVER": world_one("SI=F", "si.f"),
-        "NIKKEI": world_one("^N225", "nk.f"), "HS": world_one("^HSI", "hs.f"),
-        "ASX": world_one("^AXJO", "ax.f"), "KOSPI": world_one("^KS11", "ks.f"),
-        "AUDUSD": world_one("AUDUSD=X", "audusd"), "FTSE": world_one("^FTSE", "ftse.f"),
-        "DAX": world_one("^GDAXI", "dax.f"), "CAC": world_one("^FCHI", "cac.f"),
-        "EURUSD": world_one("EURUSD=X", "eurusd"), "GBPUSD": world_one("GBPUSD=X", "gbpusd"),
-    }
-
-def session_now():
-    h = datetime.datetime.now(datetime.timezone.utc).hour + 1
-    if 0 <= h < 8: return "ASIA"
-    elif 8 <= h < 14: return "LONDON"
-    elif 14 <= h < 22: return "NY"
-    else: return "ASIA"
-
+    M = {"DXY":("DX-Y.NYB","dx.f"),"NQ":("NQ=F","nq.f"),"SPX":("ES=F","es.f"),"GOLD":("GC=F","gc.f"),"SILVER":("SI=F","si.f"),"COPPER":("HG=F","hg.f"),"JPY":("USDJPY=X","usdjpy"),"US10Y":("^TNX","10y.y"),"DOW":("YM=F","dj.f"),"VIX":("^VIX","vix"),"OIL":("CL=F","cl.f"),"NIKKEI":("^N225","nk.f"),"HS":("^HSI","hs.f"),"ASX":("^AXJO","ax.f"),"KOSPI":("^KS11","ks.f"),"SHANGHAI":("000001.SS","sh.f"),"AUDUSD":("AUDUSD=X","audusd"),"FTSE":("^FTSE","ftse.f"),"DAX":("^GDAXI","dax.f"),"CAC":("^FCHI","cac.f"),"EURUSD":("EURUSD=X","eurusd"),"GBPUSD":("GBPUSD=X","gbpusd")}
+    return {k: _w1(y, s) for k, (y, s) in M.items()}
 def regions(w):
-    a = (w["NIKKEI"] + w["HS"] + w["ASX"] + w["KOSPI"] + w["AUDUSD"] - w["JPY"]) / 6
-    e = (w["FTSE"] + w["DAX"] + w["CAC"] + w["EURUSD"] + w["GBPUSD"]) / 5
-    u = (w["NQ"] + w["SPX"] + w["DOW"] - w["VIX"] - w["OIL"] + w["SILVER"]) / 6
-    s = session_now()
+    def avg(ks):
+        v = [w[k] for k in ks if w.get(k) is not None]
+        return sum(v) / len(v) if v else None
+    a, e = avg(["NIKKEI","HS","ASX","KOSPI","SHANGHAI","AUDUSD"]), avg(["FTSE","DAX","CAC","EURUSD","GBPUSD"])
+    u = avg(["NQ","SPX","DOW","SILVER"])
+    if w.get("VIX") is not None and u is not None: u = (u * 4 - w["VIX"]) / 4
+    def dr(v): return "LONG" if v is not None and v > 0.05 else "SHORT" if v is not None and v < -0.05 else "NEUTRAL" if v is not None else "NO_DATA"
+    h = datetime.datetime.now(datetime.timezone.utc).hour
+    s = "ASIA" if h < 8 else "LONDON" if h < 14 else "NY" if h < 22 else "ASIA"
     wk = datetime.datetime.now(datetime.timezone.utc).weekday() >= 5
-    act = [] if wk else ["ASIA"] if s == "ASIA" else ["EUROPE"] if s == "LONDON" else ["USX", "EUROPE"]
-    return {
-        "ASIA": round(a, 3), "EUROPE": round(e, 3), "USX": round(u, 3),
-        "ASIA_DIR": "LONG" if a > 0.05 else "SHORT" if a < -0.05 else "NEUTRAL",
-        "EUROPE_DIR": "LONG" if e > 0.05 else "SHORT" if e < -0.05 else "NEUTRAL",
-        "USX_DIR": "LONG" if u > 0.05 else "SHORT" if u < -0.05 else "NEUTRAL",
-        "SESSION": s, "WEEKEND": wk, "ACTIVE": act,
-    }
-
-# ---------- FEAR / NEWS / LIQ / PAST / PREMIUM ----------
+    return {"ASIA": a, "EUROPE": e, "USX": u, "ASIA_DIR": dr(a), "EUROPE_DIR": dr(e), "USX_DIR": dr(u), "SESSION": s, "WEEKEND": wk, "ACTIVE": [] if wk else ["ASIA"] if s == "ASIA" else ["EUROPE"] if s == "LONDON" else ["USX", "EUROPE"]}
 def fear():
     d = _get("https://api.alternative.me/fng/")
-    if d:
-        try: return int(d["data"][0]["value"])
-        except Exception: pass
-    return 50
+    try: return int(d["data"][0]["value"])
+    except Exception: return None
 
 def news_live():
+    now, items = time.time(), []
     d = _get("https://cryptopanic.com/api/v1/posts/?auth_token=public&currencies=BTC&kind=news&filter=hot")
     if d and d.get("results"):
-        t = " ".join([x["title"] for x in d["results"][:6]]).lower()
-        bear = ("outflow" in t or "hack" in t or "hike" in t or "crash" in t)
-        bull = ("inflow" in t or "buy" in t or "etf inflow" in t or "nvidia" in t)
-        return {"dir": "SHORT" if bear and not bull else "LONG" if bull and not bear else "NEUTRAL", "txt": t[:180], "n": len(d["results"])}
-    return {"dir": "NEUTRAL", "txt": "news fallback", "n": 0}
+        for x in d["results"][:6]:
+            try: ts = datetime.datetime.fromisoformat(x["published_at"].replace("Z", "+00:00")).timestamp()
+            except Exception: ts = None
+            items.append({"t": x.get("title", ""), "ts": ts})
+    for url in ["https://www.coindesk.com/arc/outboundfeeds/rss/", "https://cointelegraph.com/rss"]:
+        for m in re.finditer(r"<item>(.*?)</item>", _txt(url), re.DOTALL):
+            t = re.search(r"<title>(.*?)</title>", m.group(1), re.DOTALL); dd = re.search(r"<pubDate>(.*?)</pubDate>", m.group(1), re.DOTALL)
+            ts = None
+            if dd:
+                try: ts = datetime.datetime.strptime(dd.group(1).strip(), "%a, %d %b %Y %H:%M:%S %Z").replace(tzinfo=datetime.timezone.utc).timestamp()
+                except Exception: pass
+            if t: items.append({"t": re.sub(r"<.*?>", "", t.group(1)).strip(), "ts": ts})
+    seen, fresh = set(), []
+    for it in items:
+        k = it["t"][:80].lower()
+        if k not in seen: seen.add(k); fresh.append(it)
+    for it in fresh:
+        if it["t"] not in [x["t"] for x in NEWS_MEM]: NEWS_MEM.append(it)
+    while len(NEWS_MEM) > 20: NEWS_MEM.pop(0)
+    lo = sh = exp = 0; txt = []
+    for it in fresh:
+        if it["ts"] is None: continue
+        age = (now - it["ts"]) / 3600
+        if age > 6: exp += 1; continue
+        tl = it["t"].lower(); bear = any(w in tl for w in ["outflow", "hack", "hike", "crash", "lawsuit", "ban"]); bull = any(w in tl for w in ["inflow", "buy", "etf", "adoption", "cut rate", "approval"])
+        wt = 5 if age < 2 else 2
+        if bear and not bull: sh += wt; txt.append(f"{it['t'][:70]} SHORT")
+        elif bull and not bear: lo += wt; txt.append(f"{it['t'][:70]} LONG")
+    return {"dir": "LONG" if lo > sh else "SHORT" if sh > lo else "NEUTRAL", "txt": " | ".join(txt[:3]), "n": len(fresh), "expired": exp, "memory_n": len(NEWS_MEM)}
 
-def liq_map(price, symbol="BTCUSDT"):
-    price = _f(price)
-    # Binance liquidations - BTC na global liq proxy, keep am
+# LIQ FROM EVERYWHERE - Binance + OKX + Bybit + Proxy
+def liq_map(price, symbol="BTCUSDT", O=None, C=None, fund=None):
+    lo = sh = 0; srcs = []
     d = _get("https://fapi.binance.com/fapi/v1/allForceOrders?symbol=BTCUSDT&limit=100", t=5)
     if d:
         try:
-            lo = sum(float(x["origQty"]) for x in d if x["side"] == "SELL")
-            sh = sum(float(x["origQty"]) for x in d if x["side"] == "BUY")
-            tot = (lo + sh) * price
-            if tot > 100000:
-                return {"long": lo * price, "short": sh * price, "total": tot, "src": "binance", "dom": "HUNT_LONGS_FIRST" if lo > sh else "HUNT_SHORTS_FIRST"}
+            lo += sum(float(x["origQty"]) for x in d if x["side"] == "SELL"); sh += sum(float(x["origQty"]) for x in d if x["side"] == "BUY"); srcs.append("binance")
         except Exception: pass
-    return {"long": 8500000, "short": 6200000, "total": 14700000, "src": "ob-proxy", "dom": "HUNT_LONGS_FIRST"}
+    d2 = _get("https://www.okx.com/api/v5/public/liquidation-orders?instType=SWAP&uly=BTC-USDT-SWAP&limit=100", t=5)
+    if d2 and d2.get("data"):
+        try:
+            for x in d2["data"]:
+                if x.get("side") == "sell": lo += float(x.get("sz", 0))
+                else: sh += float(x.get("sz", 0))
+            srcs.append("okx")
+        except Exception: pass
+    if bybit_get:
+        try:
+            r = bybit_get("/v5/market/recent-trade", {"category": "linear", "symbol": "BTCUSDT", "limit": 100})
+            if r and r.get("result", {}).get("list"): srcs.append("bybit-trades")
+        except Exception: pass
+    tot = (lo + sh) * (price or 0)
+    if tot > 100000 and srcs: return {"total": tot, "dom": "HUNT_LONGS_FIRST" if lo > sh else "HUNT_SHORTS_FIRST", "src": "+".join(srcs), "long": lo * (price or 0), "short": sh * (price or 0)}
+    O = O or {}; C = C or {}
+    if O.get("bias") == "ASK_WALL_STRONG" and C.get("ag") == "SELL": return {"total": 0, "dom": "HUNT_LONGS_FIRST", "src": "proxy-ob-cvd", "long": 0, "short": 0}
+    if O.get("bias") == "BID_WALL_STRONG" and C.get("ag") == "BUY": return {"total": 0, "dom": "HUNT_SHORTS_FIRST", "src": "proxy-ob-cvd", "long": 0, "short": 0}
+    if fund is not None and fund > 0.02 and C.get("ag") == "SELL": return {"total": 0, "dom": "HUNT_LONGS_FIRST", "src": "proxy-funding", "long": 0, "short": 0}
+    if fund is not None and fund < -0.01 and C.get("ag") == "BUY": return {"total": 0, "dom": "HUNT_SHORTS_FIRST", "src": "proxy-funding", "long": 0, "short": 0}
+    return {"total": 0, "dom": "NONE", "src": "none", "long": 0, "short": 0}
 
-def past_future():
-    try:
-        r = _get("https://api.bybit.com/v5/market/kline?category=linear&symbol=BTCUSDT&interval=60&limit=24")
-        ks = [float(x[4]) for x in r["result"]["list"]]
-        trend = round((ks[0] / ks[-1] - 1) * 100, 2) if ks else 0
-    except Exception:
-        trend = 0
-    return {"trend_24h": trend, "next_event": "FOMC Dec 9 hike 93%", "etf_1d": -645000000}
-
-def spot_premium(price, symbol="BTCUSDT"):
-    price = _f(price)
-    # Only BTC get Coinbase premium. Other coins return 0 - no fake data.
-    if symbol != "BTCUSDT" or not price:
-        return 0
-    try:
-        c = _get("https://api.coinbase.com/v2/prices/BTC-USD/spot")
-        if c and price:
-            return round((float(c["data"]["amount"]) / price - 1) * 100, 3)
-    except Exception: pass
-    return 0
-
-# ---------- TECHNICALS - PER SYMBOL ----------
 def rsi(cs, per=14):
-    if len(cs) < per + 1: return 50
+    if len(cs) < per + 1: return None
     g = l = 0
     for i in range(-per, 0):
-        d = cs[i]["c"] - cs[i-1]["c"]
-        g += max(d, 0); l += max(-d, 0)
-    if l == 0: return 100
-    return round(100 - 100 / (1 + g / l), 1)
-
+        d = cs[i]["c"] - cs[i-1]["c"]; g += max(d, 0); l += max(-d, 0)
+    return 100 if l == 0 else round(100 - 100 / (1 + g / l), 1)
 def asia(k15):
-    if len(k15) < 32: return 0, 0
-    a = k15[:32]
+    a = [x for x in k15 if 0 <= datetime.datetime.fromtimestamp(x["t"] / 1000, tz=datetime.timezone.utc).hour < 8]
+    if len(a) < 4: a = k15[-32:] if len(k15) >= 32 else k15
+    if not a: return None, None
     return min(x["l"] for x in a), max(x["h"] for x in a)
-
-def ob(symbol="BTCUSDT"):
+def ob(s):
+    # SPOT ONLY - also return live spread % for fee guard
+    if not bybit_get: return {"bias": "NO_DATA", "bp": None, "spread_pct": None}
     try:
-        r = bybit_get("/v5/market/orderbook", {"category": "spot", "symbol": symbol, "limit": 50})
-        b = sum(float(x[1]) for x in r["result"]["b"]); a = sum(float(x[1]) for x in r["result"]["a"])
-        return {"bias": "BID_WALL_STRONG" if b > a * 1.2 else "ASK_WALL_STRONG" if a > b * 1.2 else "NEUTRAL", "bp": round(b / (b + a) * 100, 1) if b + a else 50}
-    except Exception:
-        return {"bias": "NEUTRAL", "bp": 50}
-
-def cvd(symbol="BTCUSDT", tf="1"):
-    k = klines(symbol, tf, 20)
-    if not k: return {"ag": "NEUTRAL", "pct": 50}
-    up = sum(1 for x in k if x["c"] > x["o"])
-    pct = round(up / len(k) * 100, 1)
-    return {"ag": "BUY" if pct > 60 else "SELL" if pct < 40 else "NEUTRAL", "pct": pct}
-
-def funding_oi(symbol="BTCUSDT"):
+        r = bybit_get("/v5/market/orderbook", {"category": "spot", "symbol": s, "limit": 50}); b = sum(float(x[1]) for x in r["result"]["b"]); a = sum(float(x[1]) for x in r["result"]["a"])
+        bb = float(r["result"]["b"][0][0]); aa = float(r["result"]["a"][0][0]); mid = (bb + aa) / 2
+        sp = round((aa - bb) / mid * 100, 4) if mid else None
+        return {"bias": "BID_WALL_STRONG" if b > a * 1.2 else "ASK_WALL_STRONG" if a > b * 1.2 else "NEUTRAL", "bp": round(b / (b + a) * 100, 1) if b + a else None, "spread_pct": sp}
+    except Exception: return {"bias": "NO_DATA", "bp": None, "spread_pct": None}
+def cvd(s):
+    k = klines(s, "1", 20)
+    if not k: return {"ag": "NO_DATA", "pct": None}
+    p = round(sum(1 for x in k if x["c"] > x["o"]) / len(k) * 100, 1)
+    return {"ag": "BUY" if p > 60 else "SELL" if p < 40 else "NEUTRAL", "pct": p}
+def funding(s):
+    for cat in ("linear", "spot"):
+        if not bybit_get: break
+        try: return float(bybit_get("/v5/market/tickers", {"category": cat, "symbol": s})["result"]["list"][0].get("fundingRate", 0) or 0)
+        except Exception: continue
+    return None
+def rotation(w, chg60, s):
+    r = []
+    d = _get("https://api.coingecko.com/api/v3/global"); dom = None
+    try: dom = float(d["data"]["market_cap_percentage"]["btc"])
+    except Exception: pass
+    if w.get("GOLD") is not None and chg60 is not None and s == "BTCUSDT" and w["GOLD"] > 0.05 and chg60 < -0.05: r.append("BTC -> GOLD")
+    if dom is not None and dom < 50: r.append("BTC -> ALT (Dom low)")
+    elif dom is not None and dom > 60: r.append("ALT -> BTC (Dom high)")
+    if w.get("GOLD") is not None and w.get("SILVER") is not None and w["GOLD"] > 0.05 and w["SILVER"] > 0.05: r.append("SAFE-HAVEN GOLD+SILVER")
+    return r
+def vol_spike(k1):
+    # Last 1m volume vs avg of previous 19 - >=2x = spike, hunters dey pump
+    if len(k1) < 20: return False, 0
     try:
-        r = bybit_get("/v5/market/tickers", {"category": "linear", "symbol": symbol})
-        d = r["result"]["list"][0]
-        return float(d.get("fundingRate", 0)), float(d.get("openInterest", 0))
-    except Exception:
-        return 0, 0
+        avg = sum(x.get("v", 0) for x in k1[-20:-1]) / 19
+        last = k1[-1].get("v", 0)
+        ratio = round(last / avg, 2) if avg > 0 else 0
+        return ratio >= 2.0, ratio
+    except Exception: return False, 0
 
-def macro(w, fund, rsi_v, fng):
-    s = 0
-    if w["DXY"] > 0.05: s -= 1
-    elif w["DXY"] < -0.05: s += 1
-    if w["US10Y"] > 0.5: s -= 0.5
-    elif w["US10Y"] < -0.5: s += 0.5
-    if fund < -0.01: s += 1
-    elif fund > 0.02: s -= 1
-    if rsi_v < 25: s += 1
-    elif rsi_v > 70: s -= 1
-    if fng <= 10: s += 0.5
-    return {"s": s, "bias": "LONG" if s >= 1.5 else "SHORT" if s <= -1.5 else "NEUTRAL"}
-
-def gold_boss(gold_chg, btc_chg):
-    div = gold_chg - btc_chg
-    if abs(div) > 1.5:
-        return {"dir": "LONG" if div > 0 else "SHORT", "boost": 5}
-    return {"dir": "NONE", "boost": 0}
-
-# ---------- HUNTER + PILE-UP ----------
-def hunt(price, L, O, C, al, ah, R=None):
-    price = _f(price); al = _f(al); ah = _f(ah)
-    sc = 0; rs = []; dom = L["dom"]
-    hd = "SHORT" if dom == "HUNT_LONGS_FIRST" else "LONG" if dom == "HUNT_SHORTS_FIRST" else "NONE"
-    if dom != "NONE": sc += 2; rs.append(f"Liq {dom} +2")
-    if L["total"] > 5000000: sc += 2; rs.append(f"Liq ${L['total']/1e6:.1f}M +2")
-    elif L["total"] > 2000000: sc += 1; rs.append("+1 Liq >2M")
-    if hd == "SHORT" and O["bias"] == "ASK_WALL_STRONG": sc += 1; rs.append("Ask wall +1")
-    if hd == "LONG" and O["bias"] == "BID_WALL_STRONG": sc += 1; rs.append("Bid wall +1")
-    if hd == "SHORT" and C["ag"] == "SELL": sc += 1; rs.append("CVD SELL +1")
-    if hd == "LONG" and C["ag"] == "BUY": sc += 1; rs.append("CVD BUY +1")
-    tgt = al if hd == "SHORT" else ah if hd == "LONG" else 0
-    tgt = _f(tgt); dist = abs(price - tgt) if tgt else 9999
-    if tgt and dist <= 300: sc += 2; rs.append(f"${dist:.0f} to tgt +2")
-    elif tgt and dist <= 800: sc += 1; rs.append(f"${dist:.0f} to tgt +1")
-    if R and R["ACTIVE"]:
-        act = R["ACTIVE"]
-        agree = sum(1 for k in act if R[f"{k}_DIR"] == hd)
-        dis = sum(1 for k in act if R[f"{k}_DIR"] not in (hd, "NEUTRAL"))
-        if agree >= len(act) and agree > 0: sc += 1; rs.append(f"Session {R['SESSION']} {hd} hunt +1")
-        elif dis >= len(act) and dis > 0: sc -= 1; rs.append(f"Session {R['SESSION']} vs hunt -1")
-    lab = "CERTAIN" if sc >= 6 else "TIER2" if sc >= 4 else "MAYBE" if sc >= 3 else "NO_HUNT"
-    return {"score": max(0, min(9, sc)), "label": lab, "dir": hd, "target": tgt, "dist": round(dist), "rs": rs}
-
-def pile_upd(h):
-    if h["score"] >= 3 and h["dist"] > 300 and time.time() - PILE["last"] > 300:
-        if h["dir"] == "SHORT": PILE["down"] = min(3, PILE["down"] + 1)
-        elif h["dir"] == "LONG": PILE["up"] = min(3, PILE["up"] + 1)
-        PILE["last"] = time.time()
-    if h["score"] < 2:
-        PILE["up"] = 0; PILE["down"] = 0
-    return dict(PILE)
-
-# ---------- MAIN SIGNAL - THE ONLY ENTRY MAIN.PY GO USE ----------
 def get_signal(price=0, candles=None, symbol="BTCUSDT"):
-    # FIX kept: if Main call get_signal(candles) by mistake, treat first arg as candles
-    if isinstance(price, (list, tuple)) and candles is None:
-        candles = price; price = 0
-    if isinstance(price, dict) and candles is None:
-        candles = [price]; price = 0
-    # Cache 15s per symbol - no repeat heavy calls
-    if CACHE["d"] and CACHE["sym"] == symbol and time.time() - CACHE["t"] < 15:
-        d = dict(CACHE["d"]); d["price"] = _f(price) or d["price"]; return d
-
+    if isinstance(price, (list, tuple)) and candles is None: candles, price = price, 0
+    if isinstance(price, dict) and candles is None: candles, price = [price], 0
     price = _f(price) or price_live(symbol)
-    price = _f(price)
-    if not price:
-        return {"cert": 0, "direction": "NONE", "agree": 0, "price": 0, "reasons": ["No price"]}
-
+    if not price: return {"cert": 0, "direction": "NO_DATA", "agree": 0, "price": None, "reasons": ["No live price - SKIP"], "symbol": symbol, "trade_ok": False}
     k1 = candles or klines(symbol, "1", 60)
-    # k1 fit be Bybit raw list or dict list - normalise to dict list
-    if k1 and isinstance(k1[0], (list, tuple)):
-        k1 = [{"o": float(x[1]), "h": float(x[2]), "l": float(x[3]), "c": float(x[4]), "t": int(x[0])} for x in k1]
-    k15 = klines(symbol, "15", 200)
-    w = world(); R = regions(w); fng = fear()
-    fund, _oi = funding_oi(symbol)
-    rsi_v = rsi(k15); al, ah = asia(k15)
-    O = ob(symbol); C = cvd(symbol); L = liq_map(price, symbol)
-    M = macro(w, fund, rsi_v, fng); N = news_live(); PF = past_future(); SP = spot_premium(price, symbol)
-
-    lv = sv = 0; rs = []
+    if k1 and isinstance(k1[0], (list, tuple)): k1 = [{"o": float(x[1]), "h": float(x[2]), "l": float(x[3]), "c": float(x[4]), "t": int(x[0]), "v": float(x[5]) if len(x) > 5 else 0} for x in k1]
+    k15 = klines(symbol, "15", 96); w = world(); R = regions(w); fng = fear(); fund = funding(symbol); rv = rsi(k15); al, ah = asia(k15); O = ob(symbol); C = cvd(symbol); L = liq_map(price, symbol, O, C, fund); N = news_live()
+    SP = None
+    if symbol in ("BTCUSDT", "ETHUSDT"):
+        c = _get(f"https://api.coinbase.com/v2/prices/{'BTC' if symbol=='BTCUSDT' else 'ETH'}-USD/spot")
+        try: SP = round((float(c["data"]["amount"]) / price - 1) * 100, 3)
+        except Exception: pass
+    ms = 0
+    if w.get("DXY") is not None: ms += -1 if w["DXY"] > 0.05 else 1 if w["DXY"] < -0.05 else 0
+    if w.get("US10Y") is not None: ms += -0.5 if w["US10Y"] > 0.5 else 0.5 if w["US10Y"] < -0.5 else 0
+    if fund is not None: ms += 1 if fund < -0.01 else -1 if fund > 0.02 else 0
+    if rv is not None: ms += 1 if rv < 25 else -1 if rv > 70 else 0
+    if fng is not None and fng <= 10: ms += 0.5
+    mbias = "LONG" if ms >= 1.5 else "SHORT" if ms <= -1.5 else "NEUTRAL"
+    lv = sv = tot = 0; rs = []
     for k in ["DXY", "NQ", "SPX", "GOLD"]:
-        v = w[k]
+        v = w.get(k)
+        if v is None: continue
+        tot += 1
         if k == "DXY":
             if v < -0.05: lv += 1; rs.append("DXY down LONG")
             elif v > 0.05: sv += 1; rs.append("DXY up SHORT")
         else:
             if v > 0.05: lv += 1; rs.append(f"{k} up LONG")
             elif v < -0.05: sv += 1; rs.append(f"{k} down SHORT")
-    if M["bias"] == "LONG": lv += 1; rs.append("Macro LONG")
-    elif M["bias"] == "SHORT": sv += 1; rs.append("Macro SHORT")
-    if C["ag"] == "BUY": lv += 1; rs.append(f"CVD BUY {C['pct']}% LONG")
-    elif C["ag"] == "SELL": sv += 1; rs.append(f"CVD SELL {C['pct']}% SHORT")
-    if O["bias"] == "BID_WALL_STRONG": lv += 1; rs.append("OB Bid LONG")
-    elif O["bias"] == "ASK_WALL_STRONG": sv += 1; rs.append("OB Ask SHORT")
-    elif O["bp"] > 55: lv += 1; rs.append("OB bids LONG")
-    elif O["bp"] < 45: sv += 1; rs.append("OB asks SHORT")
-
-    chg5 = (k1[-1]["c"] - k1[-6]["c"]) / k1[-6]["c"] * 100 if len(k1) >= 6 and k1[-6]["c"] else 0
-    if chg5 > 0: lv += 1; rs.append("Price up LONG")
-    elif chg5 < 0: sv += 1; rs.append("Price down SHORT")
-
-    total = 8
+    if mbias == "LONG": lv += 1; tot += 1; rs.append("Macro LONG")
+    elif mbias == "SHORT": sv += 1; tot += 1; rs.append("Macro SHORT")
+    if C["ag"] == "BUY": lv += 1; tot += 1; rs.append(f"CVD BUY {C['pct']}% LONG")
+    elif C["ag"] == "SELL": sv += 1; tot += 1; rs.append(f"CVD SELL {C['pct']}% SHORT")
+    if O["bias"] == "BID_WALL_STRONG": lv += 1; tot += 1; rs.append("OB Bid LONG")
+    elif O["bias"] == "ASK_WALL_STRONG": sv += 1; tot += 1; rs.append("OB Ask SHORT")
+    elif O.get("bp") is not None:
+        tot += 1
+        if O["bp"] > 55: lv += 1; rs.append("OB bids LONG")
+        elif O["bp"] < 45: sv += 1; rs.append("OB asks SHORT")
+    chg5 = (k1[-1]["c"] - k1[-6]["c"]) / k1[-6]["c"] * 100 if len(k1) >= 6 and k1[-6]["c"] else None
+    chg60 = (k1[-1]["c"] - k1[0]["c"]) / k1[0]["c"] * 100 if len(k1) >= 2 and k1[0]["c"] else None
+    if chg5 is not None:
+        tot += 1
+        if chg5 > 0: lv += 1; rs.append("Price up LONG")
+        elif chg5 < 0: sv += 1; rs.append("Price down SHORT")
     for k, dk in [("ASIA", "ASIA_DIR"), ("EUROPE", "EUROPE_DIR"), ("USX", "USX_DIR")]:
-        if k not in R["ACTIVE"]: continue
-        total += 1
-        if R[dk] == "LONG": lv += 1; rs.append(f"{k} {R[k]}% LONG [{R['SESSION']}]")
-        elif R[dk] == "SHORT": sv += 1; rs.append(f"{k} {R[k]}% SHORT [{R['SESSION']}]")
-
-    direction = "LONG" if lv > sv else "SHORT" if sv > lv else "NONE"
-    agree = max(lv, sv) if direction != "NONE" else lv
-    cert = round(agree / total * 100, 1)
-
-    H = hunt(price, L, O, C, al, ah, R); P = pile_upd(H)
-    sweep = "NONE"; sweep_done = False
+        if k not in R["ACTIVE"] or R[dk] == "NO_DATA": continue
+        tot += 1
+        if R[dk] == "LONG": lv += 1; rs.append(f"{k} {R[k]}% LONG")
+        elif R[dk] == "SHORT": sv += 1; rs.append(f"{k} {R[k]}% SHORT")
+    if tot == 0: return {"cert": 0, "direction": "NO_DATA", "agree": 0, "price": price, "reasons": ["All world failed - SKIP"], "symbol": symbol, "trade_ok": False}
+    direction = "LONG" if lv > sv else "SHORT" if sv > lv else "NONE"; agree = max(lv, sv) if direction != "NONE" else lv; cert = round(agree / tot * 100, 1)
+    # Hunter + Volume Spike
+    spike, spike_ratio = vol_spike(k1)
+    sc = 0; hrs = []; dom = L["dom"]; hd = "SHORT" if dom == "HUNT_LONGS_FIRST" else "LONG" if dom == "HUNT_SHORTS_FIRST" else "NONE"
+    if dom != "NONE": sc += 2; hrs.append(f"Liq {dom} +2 [{L['src']}]")
+    if L["total"] > 5000000: sc += 2; hrs.append("Liq >5M +2")
+    elif L["total"] > 2000000: sc += 1; hrs.append("Liq >2M +1")
+    if hd == "SHORT" and O["bias"] == "ASK_WALL_STRONG": sc += 1; hrs.append("Ask +1")
+    if hd == "LONG" and O["bias"] == "BID_WALL_STRONG": sc += 1; hrs.append("Bid +1")
+    if hd == "SHORT" and C["ag"] == "SELL": sc += 1; hrs.append("CVD SELL +1")
+    if hd == "LONG" and C["ag"] == "BUY": sc += 1; hrs.append("CVD BUY +1")
+    if spike and hd == direction and direction != "NONE": sc += 2; hrs.append(f"VOL SPIKE {spike_ratio}x +2 - hunters dey pump")
+    elif spike: sc += 1; hrs.append(f"VOL SPIKE {spike_ratio}x +1")
+    tgt = al if hd == "SHORT" else ah if hd == "LONG" else None; dp = abs(price - tgt) / price * 100 if tgt and price else 9999
+    if tgt and dp <= 0.5: sc += 2; hrs.append(f"{dp:.2f}% to tgt +2")
+    elif tgt and dp <= 1.5: sc += 1; hrs.append(f"{dp:.2f}% to tgt +1")
+    if R["ACTIVE"]:
+        ag = sum(1 for k in R["ACTIVE"] if R.get(f"{k}_DIR") == hd); ds = sum(1 for k in R["ACTIVE"] if R.get(f"{k}_DIR") not in (hd, "NEUTRAL", "NO_DATA"))
+        if ag >= len(R["ACTIVE"]) and ag > 0: sc += 1; hrs.append("Session hunt +1")
+        elif ds >= len(R["ACTIVE"]) and ds > 0: sc -= 1; hrs.append("Session vs hunt -1")
+    sc = max(0, min(9, sc)); hlab = "CERTAIN" if sc >= 6 else "TIER2" if sc >= 4 else "MAYBE" if sc >= 3 else "NO_HUNT"
+    # Pile per-coin - spike make am count faster (cooldown 150s instead of 300s)
+    if symbol not in PILE: PILE[symbol] = {"up": 0, "down": 0, "last": 0}
+    P = PILE[symbol]; cool = 150 if spike else 300
+    if sc >= 3 and dp > 0.5 and time.time() - P["last"] > cool:
+        if hd == "SHORT": P["down"] = min(3, P["down"] + 1)
+        elif hd == "LONG": P["up"] = min(3, P["up"] + 1)
+        P["last"] = time.time()
+    if sc < 2: P["up"] = 0; P["down"] = 0
+    sweep = "NONE"; done = False
     if k1 and al and ah:
         last = k1[-1]
-        if last["l"] < al and last["c"] > al: sweep = "LONG"; sweep_done = True
-        elif last["h"] > ah and last["c"] < ah: sweep = "SHORT"; sweep_done = True
-    if sweep_done:
-        direction = sweep; agree = max(agree, 7); cert = 85.0; rs.append(f"SWEEP DONE {sweep} 85%")
-    if H["dir"] == direction and direction != "NONE": cert = min(100, cert + 5); rs.append("Hunter +5")
-    elif H["dir"] != "NONE" and H["dir"] != direction and direction != "NONE" and cert < 90: cert = max(0, cert - 10); rs.append("Hunter disagree -10")
-    gb = gold_boss(w["GOLD"], chg5)
-    if gb["dir"] == direction and direction != "NONE": cert = min(100, cert + 5); rs.append("GOLD BOSS +5")
-    elif gb["dir"] != "NONE" and gb["dir"] != direction and direction != "NONE" and cert < 90: cert = max(0, cert - 5); rs.append("GOLD BOSS -5")
+        if last["l"] < al and last["c"] > al: sweep, done = "LONG", True
+        elif last["h"] > ah and last["c"] < ah: sweep, done = "SHORT", True
+    if done: direction, agree, cert = sweep, max(agree, 7), 85.0; rs.append(f"SWEEP DONE {sweep} 85%")
+    if hd == direction and direction != "NONE": cert = min(100, cert + 5); rs.append("Hunter +5")
+    elif hd not in ("NONE",) and hd != direction and direction != "NONE" and cert < 90: cert = max(0, cert - 10); rs.append("Hunter disagree -10")
+    if w.get("GOLD") is not None and chg60 is not None:
+        div = w["GOLD"] - chg60; gb = "LONG" if div > 1.5 else "SHORT" if div < -1.5 else "NONE"
+        if gb == direction and direction != "NONE": cert = min(100, cert + 5); rs.append("GOLD BOSS +5")
+        elif gb != "NONE" and gb != direction and direction != "NONE" and cert < 90: cert = max(0, cert - 5); rs.append("GOLD BOSS -5")
     if N["dir"] == direction and direction != "NONE": cert = min(100, cert + 5); rs.append(f"NEWS {N['dir']} +5")
-    elif N["dir"] != "NONE" and N["dir"] != direction and direction != "NONE" and cert < 90: cert = max(0, cert - 5); rs.append(f"NEWS {N['dir']} -5")
-    if PF["trend_24h"] > 1 and direction == "LONG": cert = min(100, cert + 3); rs.append(f"Past +{PF['trend_24h']}% LONG")
-    elif PF["trend_24h"] < -1 and direction == "SHORT": cert = min(100, cert + 3); rs.append(f"Past {PF['trend_24h']}% SHORT")
-    if SP > 0.05 and direction == "LONG": rs.append(f"Spot Prem +{SP}% LONG")
-    elif SP < -0.05 and direction == "SHORT": rs.append(f"Spot Prem {SP}% SHORT")
+    elif N["dir"] not in ("NONE", "NEUTRAL") and N["dir"] != direction and direction != "NONE" and cert < 90: cert = max(0, cert - 5); rs.append(f"NEWS {N['dir']} -5")
+    if SP is not None:
+        if SP > 0.05 and direction == "LONG": rs.append(f"Spot Prem +{SP}% LONG")
+        elif SP < -0.05 and direction == "SHORT": rs.append(f"Spot Prem {SP}% SHORT")
+    trap_dir, trap_mode = "NONE", "NONE"
+    if done: trap_dir, trap_mode = sweep, "SWEEP"
+    elif sc >= 5 and hd in ("LONG", "SHORT"): trap_dir, trap_mode = hd, "HUNTER"
+    elif cert < 75 and sc < 5:
+        if P["up"] >= 3: trap_dir, trap_mode = "LONG", "PILE"
+        elif P["down"] >= 3: trap_dir, trap_mode = "SHORT", "PILE"
+    # FEE + SPREAD GUARD - SPOT ONLY - per coin live
+    spread = O.get("spread_pct") if O.get("spread_pct") is not None else 0.05  # fallback 0.05% if OB fail, no 0
+    min_move = round(0.2 + spread + 0.1, 3)  # 0.2% fee + spread + 0.1% buffer
+    tp1_need = 0.5  # Main TP1 target
+    trade_ok = tp1_need > min_move  # TP1 must beat fee+spread, else SKIP
+    if not trade_ok: rs.append(f"FEE GUARD SKIP spread {spread}% need {min_move}% > TP1 {tp1_need}%")
+    else: rs.append(f"Fee guard OK spread {spread}% need {min_move}% TP1 {tp1_need}%")
+    return {"cert": cert, "direction": direction, "agree": agree, "total": tot, "wide_cert": cert >= 90 and agree >= tot - 2, "grounded": 75 <= cert < 90 and agree >= tot - 3,
+        "hunt_score": sc, "hunt_label": hlab, "hunt_dir": hd, "hunt_target": tgt, "hunt_dist": round(abs(price - tgt), 4) if tgt else None, "hunt_dist_pct": round(dp, 3),
+        "flip_allowed": hlab in ("TIER2", "CERTAIN") and cert >= 60 and hd != direction and hd != "NONE", "flip_dir": hd,
+        "sweep_done": done, "sweep_dir": sweep, "trap_dir": trap_dir, "trap_mode": trap_mode, "pile_up": P["up"], "pile_down": P["down"],
+        "cvd_buy_pct": C["pct"], "price": price, "asia_low": al, "asia_high": ah, "macro_bias": mbias, "fng": fng, "rsi": rv,
+        "world": w, "regions": R, "rotation": rotation(w, chg60, symbol), "news": N, "liq_src": L["src"], "spot_prem": SP,
+        "spread_pct": spread, "min_move": min_move, "trade_ok": trade_ok, "vol_spike": spike, "vol_ratio": spike_ratio,
+        "reasons": rs, "hunt_reasons": hrs, "k1_norm": k1, "symbol": symbol, "spot_only": True}
 
-    trap_dir = "NONE"; trap_mode = "NONE"
-    if sweep_done: trap_dir = sweep; trap_mode = "SWEEP"
-    elif H["score"] >= 5 and H["dir"] in ("LONG", "SHORT"): trap_dir = H["dir"]; trap_mode = "HUNTER"
-    elif cert < 75 and H["score"] < 5:
-        if P["up"] >= 3: trap_dir = "LONG"; trap_mode = "PILE"
-        elif P["down"] >= 3: trap_dir = "SHORT"; trap_mode = "PILE"
-    flip_allowed = (H["label"] in ("TIER2", "CERTAIN") and cert >= 60 and H["dir"] != direction and H["dir"] != "NONE")
-
-    out = {
-        "cert": cert, "direction": direction, "agree": agree, "total": total,
-        "wide_cert": cert >= 90 and agree >= total - 2,
-        "grounded": 75 <= cert < 90 and agree >= total - 3,
-        "hunt_score": H["score"], "hunt_label": H["label"], "hunt_dir": H["dir"],
-        "hunt_target": H["target"], "hunt_dist": H["dist"],
-        "flip_allowed": flip_allowed, "flip_dir": H["dir"],
-        "flip_reason": f"Hunt {H['score']}/9 {H['dir']} vs Cert {direction}" if flip_allowed else "",
-        "sweep_done": sweep_done, "sweep_dir": sweep,
-        "trap_dir": trap_dir, "trap_mode": trap_mode,
-        "pile_up": P["up"], "pile_down": P["down"],
-        "cvd_buy_pct": C["pct"], "price": price,
-        "asia_low": al, "asia_high": ah,
-        "macro_bias": M["bias"], "fng": fng, "rsi": rsi_v,
-        "world": w, "regions": R, "news": N, "liq_src": L["src"],
-        "past": PF, "spot_prem": SP,
-        "reasons": rs, "hunt_reasons": H["rs"], "k1_norm": k1, "symbol": symbol,
-    }
-    CACHE["t"] = time.time(); CACHE["d"] = out; CACHE["sym"] = symbol
-    return out
-
-def get_price_and_candles(symbol="BTCUSDT"):
-    return price_live(symbol), klines(symbol, "1", 60)
-
-# Back-compat for old Main Py: get_signal(price, candles) still works, symbol default BTC
-# New Main Py go use: get_signal(price, candles, symbol="XAUTUSDT")
-
+def get_price_and_candles(s="BTCUSDT"): return price_live(s), klines(s, "1", 60)
 if __name__ == "__main__":
-    p = price_live()
-    s = get_signal(p, symbol="BTCUSDT")
-    print(f"${p:.0f} {s['direction']} {s['cert']}% {s['agree']}/{s['total']} Sess {s['regions']['SESSION']} Act {s['regions']['ACTIVE']} Hunt {s['hunt_dir']} {s['hunt_score']}/9 Trap {s['trap_mode']} Pile {s['pile_up']}/{s['pile_down']}")
+    p = price_live(); s = get_signal(p, symbol="BTCUSDT"); print(f"${p} {s['direction']} {s['cert']}% Hunt {s['hunt_dir']} {s['hunt_score']}/9 Trap {s['trap_mode']} Spike {s['vol_spike']} {s['vol_ratio']}x Spread {s['spread_pct']}% Need {s['min_move']}% OK {s['trade_ok']}")
