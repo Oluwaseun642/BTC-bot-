@@ -1,13 +1,11 @@
-# THX MULTI V6.2 - MAIN.PY - HANDS ONLY - SPLIT FROM V5
+# THX MULTI V6.3 - MAIN.PY - HANDS ONLY - SPLIT FROM V5
 # NO brain inside. Brain na data_engine.py V19.4 (No Flip).
-# NO duplicate: no data_engine(), no get_range_1h(), no get_trend_5m() here.
 # NO flip. NO dead code.
-# PATCH V6.2: MIN per coin + how much you need per coin, every 2 minutes (120s)
+# PATCH V6.3: (1) Live price cache - no hardcoded, no $0 ZEC (2) No hold-stupidly - manage ALL held + enter best new
 import os, time, threading, traceback, datetime, math
 import requests
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from bybit_client import bybit_get, bybit_post
-# ONE-WAY IMPORT ONLY: Main -> Data Engine. Data Engine NEVER import Main.
 from data_engine import get_signal, get_price_and_candles
 
 def log(m):
@@ -16,7 +14,7 @@ def log(m):
 def env(k, d="0"):
     return os.getenv(k, d)
 
-# ---------- 1. PAIRS - OLD, KEPT ----------
+# ---------- 1. PAIRS ----------
 PRIORITY = [
     ("XAUTUSDT", "XAUT", 12.0, 25.0, 35.0),
     ("BTCUSDT", "BTC", 300.0, 600.0, 800.0),
@@ -40,12 +38,12 @@ TP1_PCT = 0.005
 TP2_PCT = 0.01
 DCA_PCT = 0.008
 FEE_PCT = 0.002
-# PATCH V6.2: MIN log every 2 mins
 MIN_LOG_EVERY = 120
 LAST_MIN_LOG = 0
+MAX_OPEN = 3
 
-# ---------- 2. BYBIT MIN ----------
 RULES = {}
+LAST_PRICE = {}
 
 def _coin_balance(coin):
     try:
@@ -88,7 +86,6 @@ def fetch_all_mins():
 
 TOTAL_NEED = fetch_all_mins()
 
-# PATCH V6.2: Show EACH coin min + price + min qty + how much you need for THAT coin + total, every 2 mins
 def log_mins_balance():
     bal_now = usdt_bal()
     total_need = sum(RULES[s]["min_amt"] for s in SYMBOLS)
@@ -110,13 +107,17 @@ def log_mins_balance():
         log(f"[TOP-UP GUIDE] Balance don reach. Bot go trade ALL 11.")
     return total_need
 
-# ---------- PRICE / SPREAD ----------
+# ---------- PRICE - V6.3 LIVE + CACHE, NO HARDCODED ----------
 def get_price(sym):
     try:
         r = bybit_get("/v5/market/tickers", {"category": "spot", "symbol": sym})
-        return float(r["result"]["list"][0]["lastPrice"])
+        p = float(r["result"]["list"][0]["lastPrice"])
+        if p > 0:
+            LAST_PRICE[sym] = p
+            return p
     except Exception:
-        return 0.0
+        pass
+    return LAST_PRICE.get(sym, 0.0)
 
 def get_spread_pct(sym):
     try:
@@ -137,7 +138,6 @@ def has_open_futures():
     except Exception:
         return False
 
-# ---------- ORDERS ----------
 def ceil_qty(qty, base_prec):
     if base_prec >= 1: return math.ceil(qty)
     dec = -int(math.floor(math.log10(base_prec)))
@@ -176,7 +176,6 @@ def spot_sell_qty(sym, qty_to_sell):
     log(f"[SELL] {sym} {qty} sold")
     return True
 
-# ---------- KEEP-ALIVE ----------
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
@@ -190,17 +189,15 @@ def ping():
         time.sleep(60)
 threading.Thread(target=ping, daemon=True).start()
 
-# ---------- STATE ----------
 STATE = {s: {"avg": 0.0, "qty": 0.0, "spent": 0.0, "last_buy": 0.0, "tp1_done": False, "last_tp": 0.0} for s in SYMBOLS}
 def reset_state(sym):
     STATE[sym] = {"avg": 0.0, "qty": 0.0, "spent": 0.0, "last_buy": 0.0, "tp1_done": False, "last_tp": STATE[sym]["last_tp"]}
 
 DAY_PROFIT = 0.0; DAY_TRADES = 0; DAY_FEES = 0.0; CUR_DAY = datetime.datetime.now().day
-
 BAL = usdt_bal()
-log(f"START MULTI V6.2 Bal ${BAL:.2f} | 11 PAIRS SPOT | Need ${TOTAL_NEED:.2f} to trade ALL | No Max Trade / No Max Loss / No Max DCA | Enter 60% / Reserve 40% DCA | TP% + Spread + Fee | One coin/cycle, re-enter if still best | Cooldown 60s | MIN per coin every 2 min | Data Engine V19.4 No Flip")
+log(f"START MULTI V6.3 Bal ${BAL:.2f} | 11 PAIRS SPOT | Need ${TOTAL_NEED:.2f} to trade ALL | Max {MAX_OPEN} open | Live price cache, no $0, no hardcoded | Manage ALL held + Enter best new | Data Engine V19.4 No Flip")
 
-# ---------- MAIN LOOP ----------
+# ---------- MAIN LOOP V6.3 ----------
 while True:
     try:
         if env("PAUSE_BOT") == "1":
@@ -243,20 +240,21 @@ while True:
             log("[WAIT] All coins in cooldown / futures active")
             time.sleep(POLL_SEC); continue
         scored.sort(key=lambda x: x[0], reverse=True)
-        conf, sym, price, decision, reason, sig = scored[0]
-        cfg = CFG[sym]; rule = RULES[sym]; st = STATE[sym]; coin = cfg["coin"]; held = coin_bal(coin)
 
-        if held >= rule["base_prec"] and st["qty"] == 0:
-            st["avg"] = price; st["qty"] = held; st["spent"] = held * price; st["last_buy"] = price; st["tp1_done"] = False
-        if held < rule["base_prec"] and st["qty"] > 0:
-            reset_state(sym); st = STATE[sym]
-
-        spread = get_spread_pct(sym)
-        tp1_needed_pct = TP1_PCT + spread + FEE_PCT + 0.0005
-        tp2_needed_pct = TP2_PCT + spread + FEE_PCT + 0.0005
-        log(f"[PICK] {sym} Conf {conf}% {decision} | {reason} | Spread {spread*100:.3f}% -> TP1 {tp1_needed_pct*100:.3f}% / ${cfg['tp1']} TP2 {tp2_needed_pct*100:.3f}% / ${cfg['tp2']} | Bal ${BAL:.2f} | Need ${TOTAL_NEED:.2f} | Add ${max(0, TOTAL_NEED-BAL):.2f} to trade ALL")
-
-        if st["qty"] > 0 and st["avg"] > 0:
+        # JOB 1: Manage ALL held - TP / DCA / HOLD
+        open_count = 0
+        for cert, sym, price, decision, reason, sig in scored:
+            cfg = CFG[sym]; rule = RULES[sym]; st = STATE[sym]; coin = cfg["coin"]; held = coin_bal(coin)
+            if held >= rule["base_prec"] and st["qty"] == 0:
+                st["avg"] = price; st["qty"] = held; st["spent"] = held * price; st["last_buy"] = price; st["tp1_done"] = False
+            if held < rule["base_prec"] and st["qty"] > 0:
+                reset_state(sym); continue
+            if st["qty"] <= 0 or st["avg"] <= 0:
+                continue
+            open_count += 1
+            spread = get_spread_pct(sym)
+            tp1_needed_pct = TP1_PCT + spread + FEE_PCT + 0.0005
+            tp2_needed_pct = TP2_PCT + spread + FEE_PCT + 0.0005
             up = price - st["avg"]
             up_pct = up / st["avg"] if st["avg"] > 0 else 0
             up_usd = up * st["qty"]
@@ -264,20 +262,20 @@ while True:
                 decision = "TP2"
             elif up >= cfg["tp1"] or up_pct >= tp1_needed_pct:
                 decision = "TP1"
-            log(f"[DATA] {sym} {decision} Conf {conf}% | {reason} | Up +${up:.4f} ({up_pct*100:.3f}%) Avg {st['avg']:.4f} Price {price:.4f}")
+            log(f"[DATA] {sym} {decision} Conf {cert}% | {reason} | Up +${up:.4f} ({up_pct*100:.3f}%) Avg {st['avg']:.4f} Price {price:.4f}")
             if decision == "TP2":
                 fee = st["spent"] * FEE_PCT
                 if up_usd < fee + 0.01:
-                    log(f"[HOLD TP2] {sym} profit ${up_usd:.4f} < fee+0.01 ${fee+0.01:.4f} - hold, no sell at loss"); time.sleep(POLL_SEC); continue
+                    log(f"[HOLD TP2] {sym} profit ${up_usd:.4f} < fee+0.01 - hold"); continue
                 if spot_sell_qty(sym, held):
                     DAY_PROFIT += up_usd - fee; DAY_TRADES += 1; DAY_FEES += fee
-                    reset_state(sym); STATE[sym]["last_tp"] = time.time()
-                    log(f"[TP2 DONE] {sym} Profit ${up_usd-fee:.2f} | Day ${DAY_PROFIT:.2f} | Cooldown 60s, fit re-enter if still best")
+                    reset_state(sym); STATE[sym]["last_tp"] = time.time(); remaining += held * price
+                    log(f"[TP2 DONE] {sym} Profit ${up_usd-fee:.2f} | Day ${DAY_PROFIT:.2f}")
             elif decision == "TP1" and not st["tp1_done"]:
                 fee = st["spent"] * FEE_PCT
                 profit_50 = up_usd * 0.5
                 if profit_50 < fee + 0.01:
-                    log(f"[HOLD TP1] {sym} 50% profit ${profit_50:.4f} < fee+0.01 ${fee+0.01:.4f} - hold for TP2"); time.sleep(POLL_SEC); continue
+                    log(f"[HOLD TP1] {sym} 50% profit ${profit_50:.4f} < fee - hold for TP2"); continue
                 sell_qty = st["qty"] * 0.5
                 if st["qty"] - sell_qty < rule["base_prec"] or sell_qty * price < rule["min_amt"]:
                     sell_qty = st["qty"]; log(f"[TP1 PATCH] {sym} sell ALL - 50% below min")
@@ -285,50 +283,60 @@ while True:
                 if spot_sell_qty(sym, sell_qty):
                     time.sleep(2); after = coin_bal(coin); sold = max(0, before - after)
                     if sold > 0:
-                        DAY_PROFIT += profit_50 - fee * 0.5; DAY_TRADES += 1
+                        DAY_PROFIT += profit_50 - fee * 0.5; DAY_TRADES += 1; remaining += sold * price
                         if sold >= st["qty"] - 0.0001:
                             reset_state(sym); STATE[sym]["last_tp"] = time.time()
                         else:
                             st["qty"] -= sold; st["spent"] = st["qty"] * st["avg"]; st["tp1_done"] = True
             elif st["last_buy"] > 0 and (price <= st["last_buy"] - cfg["dca_drop"] or price <= st["last_buy"] * (1 - DCA_PCT)):
                 if remaining < rule["min_amt"]:
-                    log(f"[SKIP DCA] {sym} Bal ${remaining:.2f} < min ${rule['min_amt']:.2f} - queue"); time.sleep(POLL_SEC); continue
-                reserve = remaining * 0.40
-                use = max(rule["min_amt"] * 1.05, reserve / len(SYMBOLS))
+                    log(f"[SKIP DCA] {sym} Bal ${remaining:.2f} < min ${rule['min_amt']:.2f} - queue"); continue
+                use = max(rule["min_amt"] * 1.05, remaining * 0.40 / len(SYMBOLS))
                 use = min(use, remaining)
-                if use < rule["min_amt"]:
-                    time.sleep(POLL_SEC); continue
+                if use < rule["min_amt"]: continue
                 if decision == "BUY" or decision in ("TP1", "TP2"):
                     before = held
                     if spot_buy(sym, use):
-                        remaining -= use
-                        time.sleep(2); after = coin_bal(coin); bought = max(0, after - before)
+                        remaining -= use; time.sleep(2); after = coin_bal(coin); bought = max(0, after - before)
                         if bought > 0:
                             st["spent"] += use; st["qty"] += bought; st["avg"] = st["spent"] / st["qty"]; st["last_buy"] = price; st["tp1_done"] = False
-                            log(f"[DCA] {sym} Bought ${use:.2f} @ {price:.4f} Avg {st['avg']:.4f} - NO MAX | Remaining ${remaining:.2f}")
+                            log(f"[DCA] {sym} Bought ${use:.2f} @ {price:.4f} Avg {st['avg']:.4f} | Remaining ${remaining:.2f}")
             else:
                 log(f"[HOLD] {sym} Avg {st['avg']:.4f} Price {price:.4f} Up +${up:.4f} Next DCA {st['last_buy']-cfg['dca_drop']:.4f} / -0.8% TP1 {st['avg']+cfg['tp1']:.4f} / {tp1_needed_pct*100:.3f}%")
-            time.sleep(POLL_SEC); continue
 
-        if decision == "BUY" and conf >= 60:
-            if remaining < rule["min_amt"]:
-                log(f"[SKIP ENTER] {sym} Bal ${remaining:.2f} < min ${rule['min_amt']:.2f} - queue, accessible ones first"); time.sleep(POLL_SEC); continue
-            enter_budget = remaining * ENTER_PCT
-            use = max(rule["min_amt"] * 1.05, enter_budget / len(SYMBOLS))
-            use = min(use, remaining)
-            if use < rule["min_amt"]:
-                time.sleep(POLL_SEC); continue
-            before = held
-            if spot_buy(sym, use):
-                remaining -= use
-                time.sleep(2); after = coin_bal(coin); bought = max(0, after - before)
-                if bought > 0:
-                    st["spent"] += use; st["qty"] += bought; st["avg"] = st["spent"] / st["qty"] if st["qty"] > 0 else price; st["last_buy"] = price
-                    log(f"[ENTER] {sym} BUY Conf {conf}% ${use:.2f} @ {price:.4f} Avg {st['avg']:.4f} | Reserve 40% left ${remaining:.2f} for DCA")
-        elif decision == "WAIT_SHORT":
-            log(f"[WAIT] {sym} WAIT_SHORT | Price {price:.4f} Bal ${BAL:.2f} | {reason}")
+        # JOB 2: Enter BEST NEW coin wey we no hold
+        if open_count < MAX_OPEN:
+            for cert, sym, price, decision, reason, sig in scored:
+                st = STATE[sym]
+                if st["qty"] > 0: continue
+                cfg = CFG[sym]; rule = RULES[sym]; coin = cfg["coin"]; held = coin_bal(coin)
+                if held >= rule["base_prec"]: continue
+                spread = get_spread_pct(sym)
+                tp1_needed_pct = TP1_PCT + spread + FEE_PCT + 0.0005
+                tp2_needed_pct = TP2_PCT + spread + FEE_PCT + 0.0005
+                log(f"[PICK] {sym} Conf {cert}% {decision} | {reason} | Spread {spread*100:.3f}% -> TP1 {tp1_needed_pct*100:.3f}% / ${cfg['tp1']} TP2 {tp2_needed_pct*100:.3f}% / ${cfg['tp2']} | Bal ${BAL:.2f} | Need ${TOTAL_NEED:.2f} | Add ${max(0, TOTAL_NEED-BAL):.2f} to trade ALL | Open {open_count}/{MAX_OPEN}")
+                if decision == "BUY" and cert >= 60:
+                    if remaining < rule["min_amt"]:
+                        log(f"[SKIP ENTER] {sym} Bal ${remaining:.2f} < min ${rule['min_amt']:.2f} - queue"); break
+                    enter_budget = remaining * ENTER_PCT
+                    use = max(rule["min_amt"] * 1.05, enter_budget / len(SYMBOLS))
+                    use = min(use, remaining)
+                    if use < rule["min_amt"]: break
+                    before = held
+                    if spot_buy(sym, use):
+                        remaining -= use; time.sleep(2); after = coin_bal(coin); bought = max(0, after - before)
+                        if bought > 0:
+                            st["spent"] += use; st["qty"] += bought; st["avg"] = st["spent"] / st["qty"] if st["qty"] > 0 else price; st["last_buy"] = price
+                            log(f"[ENTER] {sym} BUY Conf {cert}% ${use:.2f} @ {price:.4f} Avg {st['avg']:.4f} | Reserve 40% left ${remaining:.2f} for DCA")
+                    break
+                elif decision == "WAIT_SHORT":
+                    log(f"[WAIT] {sym} WAIT_SHORT | Price {price:.4f} Bal ${BAL:.2f} | {reason} | Open {open_count}/{MAX_OPEN}")
+                    break
+                else:
+                    log(f"[WAIT] {sym} Conf {cert}% Bal ${BAL:.2f} Price {price:.4f} Decision {decision} | {reason} | Open {open_count}/{MAX_OPEN}")
+                    break
         else:
-            log(f"[WAIT] {sym} Conf {conf}% Bal ${BAL:.2f} Price {price:.4f} Decision {decision} | {reason}")
+            log(f"[WAIT] Max open {MAX_OPEN} reached - manage held only, no new enter")
         time.sleep(POLL_SEC)
     except Exception as e:
         log(f"[ERR] {e}"); traceback.print_exc(); time.sleep(POLL_SEC)
