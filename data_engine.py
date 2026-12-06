@@ -1,9 +1,10 @@
-# DATA ENGINE V20.4 PATCHED - BRAIN ONLY - LIVE, NO CACHE, NO 0 - SPOT ONLY
+# DATA ENGINE V20.5 PATCHED - BRAIN ONLY - LIVE, NO CACHE, NO 0 - SPOT ONLY
 # Main: get_signal(price, candles, symbol="SUIUSDT")
 # SPOT ONLY: No futures order, no leverage. Fee guard: trade only if pump > fee+spread
 # FIX V20.3: World cert PURE - NO hunter +5/-10, NO gold +5/-5, NO news +5/-5, NO sweep 85% force.
 # FIX V20.4 OPTION A: Hunter per-coin - OB + CVD + Spike + Price for THAT coin. No more 0/9 blind when BTC liq fail.
-# Hunter / Sweep / Gold / News na separate fields. Main 3-Eyes go decide: WORLD / HUNTER / SWEEP.
+# FIX V20.5: + MOMENTUM + V-SHAPE + CALM for ALL 11 coins. World SHORT no go block Hunter/Sweep/Momentum/V.
+# Hunter / Sweep / Gold / News na separate fields. Main 5-Eyes go decide: V-PUMP / SWEEP / HUNTER / MOMENTUM / WORLD.
 import time, requests, csv, io, datetime, re
 try:
     from bybit_client import bybit_get
@@ -280,7 +281,6 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
         sc += 2; hrs.append(f"Liq {dom} +2 [{L['src']}]")
         if L["total"] > 5000000: sc += 2; hrs.append("Liq >5M +2")
         elif L["total"] > 2000000: sc += 1; hrs.append("Liq >2M +1")
-    # OB + CVD for THIS coin only - count once, set hd if liq give NONE
     if O["bias"] == "BID_WALL_STRONG" and C["ag"] == "BUY":
         sc += 2; hrs.append("OB Bid + CVD BUY +2 - hunters dey stack LONG")
         if hd == "NONE": hd = "LONG"
@@ -350,6 +350,35 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
     trade_ok = tp1_need > min_move
     if not trade_ok: rs.append(f"FEE GUARD SKIP spread {spread}% need {min_move}% > TP1 {tp1_need}%")
     else: rs.append(f"Fee guard OK spread {spread}% need {min_move}% TP1 {tp1_need}%")
+    # --- V20.5 MOMENTUM + V-SHAPE + CALM - USE EXISTING spike/chg5/done/sweep/k1 ONLY, NO REDEFINE ---
+    # chg1h from k1 (dicts): last close vs 12 candles ago (5m x 12 = 1h)
+    try:
+        chg1h = (k1[-1]["c"] - k1[-13]["c"]) / k1[-13]["c"] * 100 if len(k1) >= 13 and k1[-13]["c"] else 0.0
+        lows_1h = [x["l"] for x in k1[-12:]] if len(k1) >= 12 else [x["l"] for x in k1]
+        low_1h = min(lows_1h) if lows_1h else price
+        no_new_low = True
+        if len(k1) >= 4:
+            if min(x["l"] for x in k1[-3:]) < min(x["l"] for x in k1[-4:-3]) - 0.0001: no_new_low = False
+    except Exception:
+        chg1h = 0.0; low_1h = price; no_new_low = False
+    is_big = symbol in ("BTCUSDT", "ETHUSDT", "XAUTUSDT")
+    mom_thresh_spike = 1.5 if is_big else 2.0
+    mom_thresh_big = 2.5 if is_big else 3.5
+    mom_thresh_light = 1.0 if is_big else 1.5
+    mom_score = 0; mom_dir = "NONE"
+    if chg1h > mom_thresh_spike and spike: mom_score = 3; mom_dir = "LONG"
+    elif chg1h > mom_thresh_big: mom_score = 3; mom_dir = "LONG"
+    elif chg1h > mom_thresh_light and spike: mom_score = 2; mom_dir = "LONG"
+    elif chg1h < -mom_thresh_spike and spike: mom_score = 3; mom_dir = "SHORT"
+    elif chg1h < -mom_thresh_big: mom_score = 3; mom_dir = "SHORT"
+    if mom_dir == "LONG" and chg5 is not None and chg5 > 0.3: mom_score += 1
+    calm = abs(chg1h) <= 0.8 and not done
+    # V-SHAPE: sweep_low = wick low of sweep candle, else low_1h. Reclaim +0.5% + Spike + No new low
+    sweep_low = k1[-1]["l"] if done and sweep == "LONG" else low_1h
+    reclaim_pct = (price - sweep_low) / sweep_low * 100 if sweep_low and sweep_low > 0 else 0.0
+    v_pump = False; v_score = 0
+    if done and sweep == "LONG" and reclaim_pct >= 0.5 and spike and no_new_low: v_pump = True; v_score = 4
+    elif done and sweep == "LONG" and reclaim_pct >= 0.5 and no_new_low: v_pump = True; v_score = 3
     return {"cert": cert, "world_cert": world_cert, "direction": direction, "agree": agree, "total": tot, "wide_cert": cert >= 90 and agree >= tot - 2, "grounded": 75 <= cert < 90 and agree >= tot - 3,
         "hunt_score": sc, "hunt_label": hlab, "hunt_dir": hd, "hunt_target": tgt, "hunt_dist": round(abs(price - tgt), 4) if tgt else None, "hunt_dist_pct": round(dp, 3),
         "flip_allowed": hlab in ("TIER2", "CERTAIN") and cert >= 60 and hd != direction and hd != "NONE", "flip_dir": hd,
@@ -357,8 +386,11 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
         "cvd_buy_pct": C["pct"], "price": price, "asia_low": al, "asia_high": ah, "macro_bias": mbias, "fng": fng, "rsi": rv,
         "world": w, "regions": R, "rotation": rotation(w, chg60, symbol), "news": N, "liq_src": L["src"], "spot_prem": SP,
         "spread_pct": spread, "min_move": min_move, "trade_ok": trade_ok, "vol_spike": spike, "vol_ratio": spike_ratio,
-        "reasons": rs, "hunt_reasons": hrs, "k1_norm": k1, "symbol": symbol, "spot_only": True}
+        "reasons": rs, "hunt_reasons": hrs, "k1_norm": k1, "symbol": symbol, "spot_only": True,
+        "mom_score": mom_score, "mom_dir": mom_dir, "chg1h": round(chg1h, 3), "chg5": chg5, "calm": calm,
+        "low_1h": low_1h, "reclaim_pct": round(reclaim_pct, 3), "v_pump": v_pump, "v_score": v_score,
+        "no_new_low": no_new_low, "is_big": is_big}
 
 def get_price_and_candles(s="BTCUSDT"): return price_live(s), klines(s, "1", 60)
 if __name__ == "__main__":
-    p = price_live(); s = get_signal(p, symbol="BTCUSDT"); print(f"${p} World {s['world_cert']}% {s['direction']} Hunt {s['hunt_dir']} {s['hunt_score']}/9 Trap {s['trap_mode']} Sweep {s['sweep_done']} {s['sweep_dir']} Spike {s['vol_spike']} {s['vol_ratio']}x Spread {s['spread_pct']}% Need {s['min_move']}% OK {s['trade_ok']}")
+    p = price_live(); s = get_signal(p, symbol="BTCUSDT"); print(f"${p} World {s['world_cert']}% {s['direction']} Hunt {s['hunt_dir']} {s['hunt_score']}/9 Trap {s['trap_mode']} Sweep {s['sweep_done']} {s['sweep_dir']} Spike {s['vol_spike']} {s['vol_ratio']}x Spread {s['spread_pct']}% Need {s['min_move']}% OK {s['trade_ok']} Mom {s['mom_dir']} {s['mom_score']}/4 Chg1h {s['chg1h']}% Calm {s['calm']} V {s['v_pump']} {s['v_score']}/4")
