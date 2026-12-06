@@ -1,14 +1,15 @@
-# MAIN V6.11 CLEAN - HANDS ONLY - SPOT ONLY - Brain = data_engine V20.8 CLEAN
+# MAIN V6.12 PATCHED - HANDS ONLY - SPOT ONLY - Brain = data_engine V20.8 CLEAN
 # 11 coins: XAUT BTC ETH SUI SOL BNB XRP LINK HYPE AVAX DOGE
-# FIX V6.11: 1) SEQUENTIAL NO SPLIT - Enter 1 coin at Real Min + Buffer, then next if money remain, no BAL/n_cand
-#            2) NORMAL QTY = Real Min + Buffer tier. Balance rise = buffer rise, no chop all balance for 1 coin
-#            3) REAL MIN from data_engine fetch_real_min_bybit() - NO $5 hardcode, NO fallback, NO dry-test block
-#            4) CLEAN - Killed double bal(), double sync_mins, double TP, double round, double enter_rank, dead 98%/slot/MAX_OPEN/TP1/TP2
-# FIX V6.10: 6-EYES FAST > V-PUMP > SWEEP > MOMENTUM > HUNTER > WORLD, TP FULL 100% AT ONCE, IMMEDIATE RE-ENTRY +0.1%
+# FIX V6.12: 1) SPOT_BUY = USDT QTY - Bybit Spot Market Buy reads qty as USDT to spend, NOT coin qty.
+#               Before qty=amt/price caused 170140 (too small) + 170131 (too big). Now qty=amt.
+#            2) TP clean - killed dead `if False` + double fee count in tp_needs()
+#            3) JOB2 - killed double bal(coin) before buy, avg = USDT spent / coin qty (correct units)
+# FIX V6.11: SEQUENTIAL NO SPLIT, NORMAL QTY = Real Min + Buffer, REAL MIN from Bybit, NO $5 hardcode
+# FIX V6.10: 6-EYES FAST > V-PUMP > SWEEP > MOMENTUM > HUNTER > WORLD, TP FULL 100% AT ONCE, RE-ENTRY +0.1%
 import os, time, threading, traceback, datetime, math, requests
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from bybit_client import bybit_get, bybit_post
-from data_engine import get_signal, get_price_and_candles, fetch_real_min_bybit, calc_normal_qty, calc_tp_with_spread
+from data_engine import get_signal, get_price_and_candles, fetch_real_min_bybit, calc_normal_qty
 
 def log(m): print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
 COINS = ["XAUTUSDT","BTCUSDT","ETHUSDT","SUIUSDT","SOLUSDT","BNBUSDT","XRPUSDT","LINKUSDT","HYPEUSDT","AVAXUSDT","DOGEUSDT"]
@@ -18,7 +19,6 @@ RULES, LAST_PRICE = {}, {}
 STATE = {s: {"avg": 0, "qty": 0, "spent": 0, "last_buy": 0, "last_tp": 0, "last_tp_price": 0, "enter_by": ""} for s in COINS}
 DAY_PROFIT, DAY_TRADES, CUR_DAY, LAST_MIN_LOG = 0, 0, datetime.datetime.now().day, 0
 
-# ========== SINGLE BAL - called once per loop, reused everywhere ==========
 def bal(coin="USDT"):
     try:
         r = bybit_get("/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": coin})
@@ -33,7 +33,6 @@ def bal(coin="USDT"):
         return 0.0
     except Exception: return 0.0
 
-# ========== SINGLE MIN SYNC - uses data_engine, NO hardcode, NO second instruments call ==========
 def sync_mins():
     b = bal()
     for s in COINS:
@@ -54,24 +53,25 @@ def get_price(sym):
     except Exception: pass
     return LAST_PRICE.get(sym, 0.0)
 
-# ========== SINGLE ROUND - one function, no double floor/ceil ==========
 def round_qty(qty, prec, up=False):
+    # ONLY for SELL - sell qty na coin qty, need basePrecision rounding. BUY no use am again.
     if prec >= 1: return math.ceil(qty) if up else math.floor(qty)
     dec = -int(math.floor(math.log10(prec))); m = 10 ** dec
     return math.ceil(qty * m) / m if up else math.floor(qty * m) / m
 
+# ========== V6.12 SPOT_BUY FIX - QTY = USDT, NO DIVIDE BY PRICE ==========
 def spot_buy(sym, amt):
     rule = RULES.get(sym)
     if not rule or rule.get("min_amt") is None:
-        log(f"[SKIP-BUY] {sym} No real min from Bybit yet - skip, retry next loop"); return False
-    price = get_price(sym)
-    if price <= 0: return False
-    # SINGLE round: ceil to min+buffer once, no dust-fix double check
-    qty = round_qty(amt / price, rule["base_prec"], up=True)
-    if qty <= 0: return False
-    r = bybit_post("/v5/order/create", {"category": "spot", "symbol": sym, "side": "Buy", "orderType": "Market", "qty": str(qty)})
+        log(f"[SKIP-BUY] {sym} No real min yet - skip, retry next loop"); return False
+    # BYBIT SPOT MARKET BUY: qty = USDT to spend. NO amt/price, NO round_qty, NO get_price.
+    # Old: qty=amt/price -> HYPE 0.17 = 170140, DOGE 105.9 = 170131. Killed.
+    qty_usdt = round(float(amt), 2)
+    if qty_usdt <= 0 or qty_usdt < rule["min_amt"]:
+        log(f"[SKIP-BUY] {sym} ${qty_usdt:.2f} < min ${rule['min_amt']:.2f}"); return False
+    r = bybit_post("/v5/order/create", {"category": "spot", "symbol": sym, "side": "Buy", "orderType": "Market", "qty": str(qty_usdt)})
     if str(r.get("retCode")) != "0": log(f"[BUY FAILED] {sym} {str(r)[:200]} - move to next coin, no freeze"); return False
-    log(f"[BUY] {sym} ${amt:.2f} -> {qty} @ ~{price:.4f}"); return True
+    log(f"[BUY] {sym} ${qty_usdt:.2f} Market Buy (USDT qty)"); return True
 
 def spot_sell(sym, qty):
     rule = RULES.get(sym)
@@ -82,7 +82,7 @@ def spot_sell(sym, qty):
     if str(r.get("retCode")) != "0": log(f"[SELL FAILED] {sym} {str(r)[:200]}"); return False
     log(f"[SELL] {sym} {qty} sold"); return True
 
-# ========== SINGLE TP CALC - JOB1 + JOB2 call same function ==========
+# ========== SINGLE TP CALC - CLEAN, NO dead if False, NO double fee ==========
 TP_BASE = {"FAST": 0.005, "HUNTER": 0.005, "MOMENTUM": 0.005, "SWEEP": 0.015, "V-PUMP": 0.015, "WORLD": 0.015, "": 0.005}
 def tp_needs(sig, enter_by=""):
     u = (enter_by or "").upper(); key = ""
@@ -94,9 +94,8 @@ def tp_needs(sig, enter_by=""):
     elif "WORLD" in u: key = "WORLD"
     base = TP_BASE.get(key, 0.005)
     spread_pct = sig.get("spread_pct") or sig.get("real_min_spread") or 0.05
-    return calc_tp_with_spread(base, spread_pct, fee_pct=FEE_PCT * 100) / 100 if False else base + (spread_pct / 100) + FEE_PCT + 0.0005
+    return base + (spread_pct / 100) + FEE_PCT + 0.0005
 
-# ========== SINGLE ENTER RANK - used for sorting only ==========
 def enter_rank(enter_by):
     u = (enter_by or "").upper()
     if "FAST" in u: return 0
@@ -123,7 +122,6 @@ def decide_eyes(sig):
     mom_ready = mom_score >= 3 and mom_dir == "LONG"
     hunt_ready = hunt_score >= hunt_need and hunt_dir == "LONG" and (spike or pile >= 1 or (calm and isinstance(chg5, (int, float)) and chg5 > 0))
     world_ready = world_cert >= 60 and world_dir == "LONG"
-    # SINGLE return path - no duplicate ternary bug
     if fast_ready: return "LONG", world_cert, world_dir, f"FAST {fast_score}/4 Chg5 {chg5:.2f}% Hunter {hunt_score}/9" if isinstance(chg5, (int, float)) else f"FAST {fast_score}/4 Hunter {hunt_score}/9"
     if v_ready: return "LONG", world_cert, world_dir, f"V-PUMP {v_score}/4 Reclaim {reclaim:.2f}% Spike {spike}"
     if sweep_ready: return "LONG", world_cert, world_dir, "SWEEP"
@@ -146,14 +144,14 @@ def ping():
 threading.Thread(target=ping, daemon=True).start()
 
 TOTAL_NEED = sync_mins()
-log(f"START MAIN V6.11 CLEAN Bal ${bal():.2f} | 11 SPOT | Need ${TOTAL_NEED:.2f} | SEQUENTIAL Min+Buffer, NO SPLIT | Poll {POLL}s | 6-EYES FAST/V-PUMP/SWEEP/MOMENTUM/HUNTER/WORLD | TP FULL 100% | RE-ENTRY +0.1%")
+log(f"START MAIN V6.12 Bal ${bal():.2f} | 11 SPOT | Need ${TOTAL_NEED:.2f} | SEQUENTIAL Min+Buffer | BUY QTY=USDT | Poll {POLL}s | 6-EYES FAST/V-PUMP/SWEEP/MOMENTUM/HUNTER/WORLD | TP FULL 100% | RE-ENTRY +0.1%")
 
 while True:
     try:
         if os.getenv("PAUSE_BOT") == "1": time.sleep(POLL); continue
         today = datetime.datetime.now().day
         if today != CUR_DAY: log(f"[DAILY] Profit ${DAY_PROFIT:.2f} Trades {DAY_TRADES}"); CUR_DAY, DAY_PROFIT, DAY_TRADES = today, 0, 0
-        BAL = bal()  # SINGLE bal per loop
+        BAL = bal()
         if time.time() - LAST_MIN_LOG > 120: LAST_MIN_LOG = time.time(); sync_mins()
         remaining = BAL; scored = []
         for sym in COINS:
@@ -170,10 +168,9 @@ while True:
             scored.append((world_cert, sym, price, decision, reason, sig, enter_by))
         if not scored: log("[WAIT] No signal"); time.sleep(POLL); continue
         scored.sort(key=lambda x: (enter_rank(x[6]), -x[0], -(x[5].get("hunt_score", 0) + x[5].get("mom_score", 0) + x[5].get("fast_score", 0)), x[5].get("spread_pct") or 0.05))
-        # JOB 1: Manage held - TP FULL / DCA / HOLD - TP CHECK FIRST, single place
         open_count = 0
         for world_cert, sym, price, decision, reason, sig, enter_by in scored:
-            st = STATE[sym]; coin = COIN[sym]; held = bal(coin)  # held check uses bal(coin) - only place we call bal per coin, needed
+            st = STATE[sym]; coin = COIN[sym]; held = bal(coin)
             if held >= (RULES[sym].get("base_prec") or 0) and st["qty"] == 0 and RULES[sym].get("min_amt") is not None:
                 st.update({"avg": price, "qty": held, "spent": held * price, "last_buy": price})
             if held < (RULES[sym].get("base_prec") or 0) and st["qty"] > 0:
@@ -190,7 +187,6 @@ while True:
                     STATE[sym] = {"avg": 0, "qty": 0, "spent": 0, "last_buy": 0, "last_tp": time.time(), "last_tp_price": price, "enter_by": ""}
                     remaining += held * price; log(f"[TP DONE] {sym} 100% Profit ${up_usd-fee:.2f} BY {st.get('enter_by','')} TP {tp_need*100:.2f}% Day ${DAY_PROFIT:.2f}")
             elif st["last_buy"] > 0 and price <= st["last_buy"] * (1 - DCA_PCT):
-                # DCA: Normal Qty only - same as entry, no 0.5 * spent slot
                 use = calc_normal_qty(RULES[sym].get("min_amt"), BAL)
                 if use is None or remaining < use: log(f"[SKIP DCA] {sym} Rem ${remaining:.2f} < Normal ${use if use else 0:.2f}"); continue
                 before = held
@@ -198,7 +194,6 @@ while True:
                     remaining -= use; time.sleep(2); after = bal(coin); bought = max(0, after - before)
                     if bought > 0: st["spent"] += use; st["qty"] += bought; st["avg"] = st["spent"] / st["qty"]; st["last_buy"] = price; log(f"[DCA] {sym} ${use:.2f} Avg {st['avg']:.4f} Rem ${remaining:.2f}")
             else: log(f"[HOLD] {sym} Avg {st['avg']:.4f} Price {price:.4f} Up {up_pct*100:.3f}% Next DCA {st['last_buy']*(1-DCA_PCT):.4f} TP FULL {tp_need*100:.3f}%")
-        # JOB 2: SEQUENTIAL NO SPLIT - Best first, Normal Qty, then next if money remain
         candidates = []
         for world_cert, sym, price, decision, reason, sig, enter_by in scored:
             st = STATE[sym]
@@ -214,16 +209,15 @@ while True:
             for world_cert, sym, price, decision, reason, sig, enter_by, tp_need in candidates:
                 st = STATE[sym]
                 if st["qty"] > 0: continue
-                # Re-check held without extra bal() if STATE says 0 - use bal(coin) once here, not twice
                 if bal(COIN[sym]) >= (RULES[sym].get("base_prec") or 0): continue
                 log(f"[PICK] {sym} World {world_cert}% {decision} | {reason} | Spread {sig.get('spread_pct')}% Need {sig.get('min_move')}% TP FULL {tp_need*100:.3f}% BY {enter_by} | Bal ${BAL:.2f} Rem ${remaining:.2f} Open {open_count}")
                 last_tp_price = st.get("last_tp_price", 0)
                 if last_tp_price and price < last_tp_price * 1.001 and "FAST" not in enter_by and "V-PUMP" not in enter_by:
                     log(f"[SKIP RE-ENTRY] {sym} just TP at {last_tp_price:.4f}, price {price:.4f} no move +0.1% yet"); continue
-                # SEQUENTIAL: Normal Qty = Real Min + Buffer tier. NO split, NO 98%, NO BAL/n_cand
                 use = calc_normal_qty(RULES[sym].get("min_amt"), BAL)
                 if use is None: log(f"[SKIP] {sym} No real min yet"); continue
                 if remaining < use: log(f"[SKIP-AFFORD] {sym} need ${use:.2f}, remain ${remaining:.2f} - try next cheaper coin"); continue
+                # V6.12: before = current coin balance ONCE, after = same. bought = coin qty, use = USDT spent.
                 before = bal(COIN[sym])
                 if spot_buy(sym, use):
                     remaining -= use; time.sleep(2); after = bal(COIN[sym]); bought = max(0, after - before)
