@@ -1,9 +1,10 @@
-# MAIN V7.2 CLEAN - FUT LONG 50x + SPOT DIP - main.py ONLY - Brain = data_engine V20.8
+# MAIN V7.3 CLEAN - FUT LONG 50x + SPOT DIP - main.py ONLY - Brain = data_engine V20.8
 # FUT: 50x Isolated Hidden TP/SL, Qty 0.005 start +0.005 per +$8 after +$10 profit, cap 0.050, normalized by BTC price
 # TP LADDER: $500->$600->$700->$800 (+$100/rung) when cost wide. Quick $500, Wide $1000. TP = Rung + Spread + Fee + Funding + Buffer
 # SL FUT: $600 wick 1.26%, Warn $500 wick. GATE: World>=70% + Hunter>=4/9 MUST, FAST/V/MOM = BONUS. Session Asia/London/NY bonus.
 # SPOT: Dip $5.20, DCA -0.8%/-1.6%/-2.4%, No SL. RESERVE: Dynamic $5.20 only when Spot dumping, else long all. SEQUENTIAL, no split. 60s re-check. SYNC+LEGACY+RESET.
-# LOGS V7.2: [WIN]/[LOSS] + WinRate, [ENTRY] Entry/TP/SL, [WICKS TO TP] how many $100 wicks remain. PILE-ALERT + TP CHECK FIRST kept - protection, no blocker.
+# LOGS: [WIN]/[LOSS] + WinRate, [ENTRY] Entry/TP/SL, [WICKS TO TP]. PILE-ALERT + TP CHECK FIRST kept.
+# FIX V7.3: sync Sell Min Qty for all 11 coins for judge. spot_sell top-up ONLY if that Spot coin need am (HYPE). Futures untouched, no Spot holding = fix hidden.
 import os, time, threading, traceback, datetime, math, requests
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from bybit_client import bybit_get, bybit_post
@@ -47,11 +48,20 @@ def sync_mins():
     b = bal()
     for s in COINS:
         real_min, base_prec, tick, min_qty, p_now, spread = fetch_real_min_bybit(s)
+        sell_min_qty = min_qty
+        sell_min_amt = real_min or 5.0
+        try:
+            r = bybit_get("/v5/market/instruments-info", {"category": "spot", "symbol": s})
+            info = r["result"]["list"][0]
+            lot = info.get("lotSizeFilter", {})
+            if lot.get("minOrderQty"): sell_min_qty = float(lot["minOrderQty"])
+            if lot.get("minOrderAmt"): sell_min_amt = float(lot["minOrderAmt"])
+        except Exception: pass
         if real_min is None:
-            if s not in RULES: RULES[s] = {"min_amt": None, "base_prec": 0.001, "tick": 0.01, "min_qty": 0}
+            if s not in RULES: RULES[s] = {"min_amt": None, "base_prec": 0.001, "tick": 0.01, "min_qty": 0, "sell_min_qty": 0, "sell_min_amt": 5.0}
             continue
-        RULES[s] = {"min_amt": real_min, "base_prec": base_prec, "tick": tick, "min_qty": min_qty}
-        log(f"[MIN-BYBIT] {s} Real Min=${real_min:.2f} Price ${p_now:.4f} Spread {spread:.4f}% | {'UNLOCKED ✅' if b >= real_min else 'LOCKED 🔒'}")
+        RULES[s] = {"min_amt": real_min, "base_prec": base_prec, "tick": tick, "min_qty": min_qty, "sell_min_qty": sell_min_qty, "sell_min_amt": sell_min_amt}
+        log(f"[MIN-BYBIT] {s} Buy Min=${real_min:.2f} Price ${p_now:.4f} Spread {spread:.4f}% | Sell Min Qty={sell_min_qty} Sell Min $={sell_min_amt:.2f} | {'UNLOCKED ✅' if b >= real_min else 'LOCKED 🔒'}")
     return sum(RULES[s]["min_amt"] for s in COINS if RULES[s].get("min_amt") is not None)
 
 def round_qty(qty, prec, up=False):
@@ -83,10 +93,9 @@ def tp_calc(spread, is_wide, btc_p, is_fut):
 def sl_pct(btc_p): return 600.0 / btc_p
 def warn_pct(btc_p): return 500.0 / btc_p
 
-# WICKS TO TP: 1 wick = $100 = 0.21% of BTC price. How many wicks remain?
 def wicks_to_tp(price, tp_price, btc_p):
     if price <= 0 or btc_p <= 0: return 99.9
-    wick_price = price * (100.0 / btc_p)  # $100 wick in this coin's price
+    wick_price = price * (100.0 / btc_p)
     if wick_price <= 0: return 99.9
     return max(0.0, (tp_price - price) / wick_price)
 
@@ -111,11 +120,11 @@ def session():
 def decide(sig):
     wc = sig.get("world_cert", sig.get("cert", 0)); wd = sig.get("direction", "NONE")
     hs = sig.get("hunt_score", 0); hd = sig.get("hunt_dir", "NONE")
-    spike = sig.get("vol_spike", False); pile = sig.get("pile_up", 0) + sig.get("pile_down", 0)
+    spike = sig.get("vol_spike", False)
     sw_done = sig.get("sweep_done", False); sw_dir = sig.get("sweep_dir", "NONE")
     ms = sig.get("mom_score", 0); md = sig.get("mom_dir", "NONE")
-    chg1h = sig.get("chg1h", 0); chg5 = sig.get("chg5", 0); calm = sig.get("calm", False)
-    vp = sig.get("v_pump", False); vs = sig.get("v_score", 0); rec = sig.get("reclaim_pct", 0)
+    chg1h = sig.get("chg1h", 0); chg5 = sig.get("chg5", 0)
+    vp = sig.get("v_pump", False); vs = sig.get("v_score", 0)
     fl = sig.get("fast_long", False); fs = sig.get("fast_score", 0)
     sess, sbonus = session()
     wneed = 68 if sbonus else 70
@@ -175,9 +184,25 @@ def spot_sell(sym, qty):
     if not rule: return False
     qty = round_qty(qty, rule["base_prec"])
     if qty <= 0: return False
+    price_now = get_price(sym)
+    sell_min_qty = rule.get("sell_min_qty") or 0
+    sell_min_amt = rule.get("sell_min_amt") or 5.0
+    needs_topup = (qty < sell_min_qty) or (qty * price_now < sell_min_amt)
+    if needs_topup:
+        need_qty = max(sell_min_qty - qty, 0)
+        need_usd = max(sell_min_amt - qty * price_now, 0)
+        top_up_usd = max(need_qty * price_now, need_usd) + 0.50
+        log(f"[TOP-UP FOR SELL] {sym} Held {qty} < Sell Min Qty {sell_min_qty} / Value ${qty*price_now:.2f} < Min ${sell_min_amt:.2f} - buying top-up ${top_up_usd:.2f} to reach sellable, then sell all. Futures untouched.")
+        if not spot_buy(sym, round(top_up_usd, 2)):
+            log(f"[TOP-UP FAILED] {sym} cannot top-up, hold for now"); return False
+        time.sleep(2)
+        qty = bal(COIN[sym]); qty = round_qty(qty, rule["base_prec"]); price_now = get_price(sym)
+        log(f"[TOP-UP DONE] {sym} New held {qty} Value ${qty*price_now:.2f} - now sellable, selling all")
     r = bybit_post("/v5/order/create", {"category": "spot", "symbol": sym, "side": "Sell", "orderType": "Market", "qty": str(qty)})
-    if str(r.get("retCode")) != "0": log(f"[SPOT SELL FAILED] {sym} {str(r)[:200]}"); return False
-    log(f"[SPOT SELL] {sym} {qty} sold"); return True
+    if str(r.get("retCode")) != "0":
+        if "170140" in str(r): log(f"[HOLD TP SPOT - 170140] {sym} Still below sell min after top-up - hold, no spam"); return False
+        log(f"[SPOT SELL FAILED] {sym} {str(r)[:200]}"); return False
+    log(f"[SPOT SELL] {sym} {qty} sold ${qty*price_now:.2f}"); return True
 
 def sync_live():
     for s in COINS:
@@ -217,7 +242,7 @@ threading.Thread(target=ping, daemon=True).start()
 
 TOTAL_NEED = sync_mins()
 DEPLOY_BAL = bal()
-log(f"START MAIN V7.2 CLEAN Bal ${DEPLOY_BAL:.2f} | 11 FUT LONG 50x + SPOT DIP | Need ${TOTAL_NEED:.2f} | Qty 0.005 +0.005 per +$8 after +$10, cap 0.050 | TP $500->$600->$700 ladder | SL $600 wick | Reserve $5.20 dynamic | Poll {POLL}s | 60s Re-check | WIN/LOSS + WICKS TO TP logs")
+log(f"START MAIN V7.3 CLEAN Bal ${DEPLOY_BAL:.2f} | 11 FUT LONG 50x + SPOT DIP | Need ${TOTAL_NEED:.2f} | Qty 0.005 +0.005 per +$8 after +$10, cap 0.050 | TP $500->$600->$700 ladder | SL $600 wick | Reserve $5.20 dynamic | Poll {POLL}s | 60s Re-check | WIN/LOSS + WICKS TO TP logs | SELL MIN TOP-UP hidden")
 sync_live()
 
 while True:
@@ -241,7 +266,6 @@ while True:
             scored.append((rank(enter_by), wc, sym, price, decision, reason, sig, enter_by, wide))
         if not scored: log("[WAIT] No signal"); time.sleep(POLL); continue
         scored.sort(key=lambda x: (x[0], -x[1]))
-        # JOB 1: Manage held - TP CHECK FIRST - close old money first, then look for new money. Same 5s loop, no delay.
         open_count = 0
         for _, wc, sym, price, decision, reason, sig, enter_by, wide in scored:
             st = STATE[sym]
@@ -276,7 +300,6 @@ while True:
                         remaining -= SPOT_AMT; time.sleep(2); after = bal(COIN[sym]); bought = max(0, after - before)
                         if bought > 0: st["spent"] += SPOT_AMT; st["qty"] += bought; st["avg"] = st["spent"] / st["qty"]; st["last_buy"] = price; st["dca"] += 1; log(f"[DCA] {sym} ${SPOT_AMT:.2f} DCA {st['dca']}/3 Avg {st['avg']:.4f} Rem ${remaining:.2f}")
                 else: log(f"[HOLD SPOT] {sym} Avg {st['avg']:.4f} Price {price:.4f} Up {up*100:.3f}% TP {tp_need*100:.2f}% DCA {st['dca']}/3 | Wicks to TP {wicks:.1f}")
-        # JOB 2: SEQUENTIAL - FUT first, then SPOT, one after the other, NO split
         fut_cands = [x for x in scored if x[4] == "FUT_LONG" and STATE[x[2]]["mode"] == ""]
         spot_cands = [x for x in scored if x[4] == "SPOT_DIP" and STATE[x[2]]["mode"] == ""]
         reserve_now = 0.0 if fut_cands else FUT_RESERVE
