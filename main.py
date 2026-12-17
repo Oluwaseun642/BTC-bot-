@@ -39,6 +39,7 @@ STATE = {s: {"mode": "", "avg": 0, "qty": 0, "spent": 0, "margin": 0, "last_buy"
 DAY_PROFIT, DAY_TRADES, CUR_DAY, LAST_MIN_LOG = 0, 0, datetime.datetime.now().day, 0
 DEPLOY_BAL, PROFIT_DEPLOY = 0.0, 0.0
 WINS, LOSSES = 0, 0
+LAST_SCAN_LOG = 0
 
 def bal(coin="USDT"):
     try:
@@ -343,6 +344,10 @@ while True:
             scored.append((wc, sym, price, decision, reason, sig, hs, chg5))
         if not scored: log("[WAIT] No signal"); time.sleep(POLL); continue
         scored.sort(key=lambda x: -x[0])
+        if time.time() - LAST_SCAN_LOG > 60:
+            LAST_SCAN_LOG = time.time()
+            for _wc, _sym, _price, _dec, _reason, _sig, _hs, _chg5 in scored[:3]:
+                log(f"[SCAN] {_sym} {_dec} World {_wc}%/{WORLD_NEED.get(_sym,70)}% {_sig.get('direction')} Hunter {_hs}/9 {_sig.get('hunt_dir')} GoodPump {_sig.get('good_pump')} Session {_sig.get('session_long')} Vol {_sig.get('vol_ratio')}x Chg5 {_chg5}% Price {_price:.4f}")
         open_count = 0
         for _, sym, price, decision, reason, sig, hs, chg5 in scored:
             st = STATE[sym]
