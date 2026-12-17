@@ -1,12 +1,14 @@
-# MAIN V9 FINAL + LIVE WEIGHTS - FUT LONG 50x + SPOT DIP - Brain = data_engine V9 FINAL
+# MAIN V9 FINAL + LIVE WEIGHTS + TRAILING LOCK - FUT LONG 50x + SPOT DIP - Brain = data_engine V9 FINAL
 # ENTRY: World (Macro 60% + Live 40%) >= Per-Coin Need (60-70%) OR Compensation (Need-5% + Hunter 8/9 + Vol 3x)
 # + Hunter LONG >=6/9 + GoodPump True + SessionLong True. Monster 2 polls / Good 3 polls. No max FUT.
-# WEAK TP V9 TIGHT: Secured = Fee+Spread+Funding+$0.30. Need 2/4 weak + confirm 2 polls. If strong -> HOLD to Full TP.
-# COOLDOWN: SL 5min, TP 60s. SPOT: Dip -1.5%, TP over fees, DCA -0.8%/-1.6%/-2.4%, No SL. USDT.D Guard.
+# WEAK TP TRAILING: Secured = Fee+Spread+Funding+$0.30. Confirmed peak 2 polls. Breathe $150 wick room.
+# WARNING below floor: need 2/4 weak + confirm 2 polls. HARD extra $100 wick: weak>=1 or net<=secured protect.
+# Wick alone no TP. If strong -> HOLD to Full TP. COOLDOWN: SL 5min, TP 60s.
+# SPOT: Dip -1.5%, TP over fees, DCA -0.8%/-1.6%/-2.4%, No SL. USDT.D Guard.
 import os, time, threading, traceback, datetime, math, requests
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from bybit_client import bybit_get, bybit_post
-from data_engine import get_signal, get_price_and_candles, fetch_real_min_bybit
+from data_engine import get_signal, get_price_and_candles, fetch_real_min_bybit, trailing_lock_zone
 
 def log(m): print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
 
@@ -21,7 +23,7 @@ WEAK_WATCH = {s: 0 for s in COINS}
 USDT_D_LAST, USDT_D_RISING = 0.0, False
 WORLD_NEED = {"BTCUSDT": 70, "ETHUSDT": 70, "SOLUSDT": 65, "SUIUSDT": 65, "HYPEUSDT": 65, "AVAXUSDT": 65, "LINKUSDT": 65, "DOGEUSDT": 62, "XRPUSDT": 62, "XAUTUSDT": 60, "BNBUSDT": 60}
 
-STATE = {s: {"mode": "", "avg": 0, "qty": 0, "spent": 0, "margin": 0, "last_buy": 0, "last_tp": 0, "last_tp_price": 0, "enter_by": "", "dca": 0, "tp": 0, "sl": 0, "cool": 0, "legacy": False, "peak_net": 0, "locked": False, "lock_need": 0.0, "hunter_entry": 0, "pre_qty": 0, "pre_tp": 0, "pre_sl": 0} for s in COINS}
+STATE = {s: {"mode": "", "avg": 0, "qty": 0, "spent": 0, "margin": 0, "last_buy": 0, "last_tp": 0, "last_tp_price": 0, "enter_by": "", "dca": 0, "tp": 0, "sl": 0, "cool": 0, "legacy": False, "peak_net": 0, "locked": False, "lock_need": 0.0, "hunter_entry": 0, "pre_qty": 0, "pre_tp": 0, "pre_sl": 0, "trail_peak_net": 0, "peak_candidate_net": 0, "peak_candidate_polls": 0} for s in COINS}
 DAY_PROFIT, DAY_TRADES, CUR_DAY, LAST_MIN_LOG = 0, 0, datetime.datetime.now().day, 0
 DEPLOY_BAL, PROFIT_DEPLOY = 0.0, 0.0
 WINS, LOSSES = 0, 0
@@ -236,7 +238,7 @@ def sync_live():
             p = get_price(s); STATE[s].update({"mode": "SPOT-LEGACY", "avg": p, "qty": held, "spent": held * p, "last_buy": p, "legacy": True})
             log(f"[SYNC-SPOT] {s} held {held} Avg {p:.4f} - legacy, manage till close")
         elif STATE[s]["mode"] in ("SPOT", "SPOT-LEGACY") and held < prec:
-            log(f"[SYNC-LIVE] {s} Spot live 0 but STATE say hold - clear stale"); STATE[s].update({"mode": "", "qty": 0, "avg": 0, "spent": 0, "legacy": False})
+            log(f"[SYNC-LIVE] {s} Spot live 0 but STATE say hold - clear stale"); STATE[s].update({"mode": "", "qty": 0, "avg": 0, "spent": 0, "legacy": False, "peak_net": 0, "locked": False, "trail_peak_net": 0, "peak_candidate_net": 0, "peak_candidate_polls": 0})
     try:
         r = bybit_get("/v5/position/list", {"category": "linear", "settleCoin": "USDT"})
         live_fut = {}
@@ -252,19 +254,19 @@ def sync_live():
                 log(f"[SYNC-FUT] {sym} LONG {size} @ {e:.4f} - legacy, manage till close")
         for s in COINS:
             if STATE[s]["mode"] in ("FUT", "FUT-LEGACY") and s not in live_fut:
-                log(f"[SYNC-LIVE] {s} FUT live 0 but STATE say hold - clear stale"); STATE[s].update({"mode": "", "qty": 0, "avg": 0, "spent": 0, "margin": 0, "legacy": False})
+                log(f"[SYNC-LIVE] {s} FUT live 0 but STATE say hold - clear stale"); STATE[s].update({"mode": "", "qty": 0, "avg": 0, "spent": 0, "margin": 0, "legacy": False, "peak_net": 0, "locked": False, "trail_peak_net": 0, "peak_candidate_net": 0, "peak_candidate_polls": 0})
     except Exception as e: log(f"[SYNC-FUT FAIL] {e}")
 
 def reset(sym):
-    log(f"[RESET] {sym} Legacy closed, now on V9 FINAL")
-    STATE[sym] = {"mode": "", "avg": 0, "qty": 0, "spent": 0, "margin": 0, "last_buy": 0, "last_tp": 0, "last_tp_price": 0, "enter_by": "", "dca": 0, "tp": 0, "sl": 0, "cool": time.time() + COOL_TP, "legacy": False, "peak_net": 0, "locked": False, "lock_need": 0.0, "hunter_entry": 0, "pre_qty": 0, "pre_tp": 0, "pre_sl": 0}
+    log(f"[RESET] {sym} Legacy closed, now on V9 FINAL + TRAILING LOCK")
+    STATE[sym] = {"mode": "", "avg": 0, "qty": 0, "spent": 0, "margin": 0, "last_buy": 0, "last_tp": 0, "last_tp_price": 0, "enter_by": "", "dca": 0, "tp": 0, "sl": 0, "cool": time.time() + COOL_TP, "legacy": False, "peak_net": 0, "locked": False, "lock_need": 0.0, "hunter_entry": 0, "pre_qty": 0, "pre_tp": 0, "pre_sl": 0, "trail_peak_net": 0, "peak_candidate_net": 0, "peak_candidate_polls": 0}
     PUMP_WATCH[sym] = 0; WEAK_WATCH[sym] = 0
 
 def clear(sym, is_legacy, was_sl=False):
     if is_legacy: reset(sym)
     else:
         cool = COOL_SL if was_sl else COOL_TP
-        STATE[sym].update({"mode": "", "avg": 0, "qty": 0, "spent": 0, "margin": 0, "last_tp": time.time(), "last_tp_price": STATE[sym]["avg"], "cool": time.time() + cool, "enter_by": "", "dca": 0, "peak_net": 0, "locked": False, "lock_need": 0.0, "hunter_entry": 0, "pre_qty": 0, "pre_tp": 0, "pre_sl": 0})
+        STATE[sym].update({"mode": "", "avg": 0, "qty": 0, "spent": 0, "margin": 0, "last_tp": time.time(), "last_tp_price": STATE[sym]["avg"], "cool": time.time() + cool, "enter_by": "", "dca": 0, "peak_net": 0, "locked": False, "lock_need": 0.0, "hunter_entry": 0, "pre_qty": 0, "pre_tp": 0, "pre_sl": 0, "trail_peak_net": 0, "peak_candidate_net": 0, "peak_candidate_polls": 0})
         PUMP_WATCH[sym] = 0; WEAK_WATCH[sym] = 0
 
 class H(BaseHTTPRequestHandler):
@@ -281,7 +283,7 @@ threading.Thread(target=ping, daemon=True).start()
 
 TOTAL_NEED = sync_mins()
 DEPLOY_BAL = bal()
-log(f"START MAIN V9 FINAL Bal ${DEPLOY_BAL:.2f} | 11 coins FUT LONG 50x + SPOT DIP | World Macro60+Live40 >= Per-Coin 60-70% OR Comp | Hunters LONG>=6/9 + GoodPump + SessionLong | Monster 2 polls / Good 3 polls | Weak TP Tight Secured+2signals+2polls | No Max FUT | USDT.D Guard | Poll {POLL}s")
+log(f"START MAIN V9 FINAL + TRAILING LOCK Bal ${DEPLOY_BAL:.2f} | 11 coins FUT LONG 50x + SPOT DIP | World Macro60+Live40 >= Per-Coin 60-70% OR Comp | Hunters LONG>=6/9 + GoodPump + SessionLong | Monster 2 polls / Good 3 polls | Weak TP Trailing Breathe150 Warning2weak2polls Hard100 | No Max FUT | USDT.D Guard | Poll {POLL}s")
 sync_live()
 
 while True:
@@ -340,30 +342,47 @@ while True:
                 tp_price = st["avg"] * (1 + tp_need); wicks = wicks_to_tp(price, tp_price, BTC_P)
                 gross = (price - st["avg"]) * st["qty"]; fee = st["spent"] * FEE_FUT; net = gross - fee
                 if net > st.get("peak_net", 0): st["peak_net"] = net
+                if net > st.get("trail_peak_net", 0):
+                    if st.get("peak_candidate_net", 0) > 0 and net >= st.get("peak_candidate_net", 0) * 0.98:
+                        st["peak_candidate_polls"] = st.get("peak_candidate_polls", 0) + 1
+                    else:
+                        st["peak_candidate_net"] = net; st["peak_candidate_polls"] = 1
+                    if st.get("peak_candidate_polls", 0) >= 2:
+                        st["trail_peak_net"] = max(st.get("trail_peak_net", 0), min(net, st["peak_candidate_net"]))
+                        st["peak_candidate_net"] = net; st["peak_candidate_polls"] = 1
                 lock_need = weak_tp_v9_need(st["spent"], spread); st["lock_need"] = lock_need
                 if net >= lock_need and not st.get("locked"):
-                    st["locked"] = True; log(f"[PROFIT LOCK V9] {sym} Net ${net:.2f} >= Secured ${lock_need:.2f} (Fee+Spread+Funding+0.30) Peak ${st['peak_net']:.2f}")
-                log(f"[DATA FUT] {sym} {decision} | {reason} | Up {up*100:.3f}% Net ${net:.2f} Peak ${st['peak_net']:.2f} Lock ${lock_need:.2f} Locked {st.get('locked')} Avg {st['avg']:.4f} Price {price:.4f} TP {tp_need*100:.2f}% (${rung:.0f}) SL -{sl_need*100:.2f}% | Wicks {wicks:.1f}")
+                    st["locked"] = True; log(f"[PROFIT LOCK V9] {sym} Net ${net:.2f} >= Secured ${lock_need:.2f} (Fee+Spread+Funding+0.30) Peak ${st['peak_net']:.2f} TrailPeak ${st.get('trail_peak_net',0):.2f}")
+                log(f"[DATA FUT] {sym} {decision} | {reason} | Up {up*100:.3f}% Net ${net:.2f} Peak ${st['peak_net']:.2f} TrailPeak ${st.get('trail_peak_net',0):.2f} Lock ${lock_need:.2f} Locked {st.get('locked')} Avg {st['avg']:.4f} Price {price:.4f} TP {tp_need*100:.2f}% (${rung:.0f}) SL -{sl_need*100:.2f}% | Wicks {wicks:.1f}")
                 if up >= tp_need:
                     if fut_close(sym, st["qty"]): DAY_PROFIT += net; DAY_TRADES += 1; remaining += st["margin"] + net; log(f"[TP DONE FUT] {sym} Profit ${net:.2f} TP {tp_need*100:.2f}% Day ${DAY_PROFIT:.2f}"); log_win_loss(sym, "FUT", net, True, tp_need); clear(sym, st["legacy"], was_sl=False)
                 elif up <= -sl_need:
                     if fut_close(sym, st["qty"]): DAY_PROFIT += net; DAY_TRADES += 1; log(f"[SL DONE FUT] {sym} Loss ${net:.2f} - cool 5min, no revenge"); log_win_loss(sym, "FUT", net, False, tp_need); clear(sym, st["legacy"], was_sl=True)
                 elif st.get("locked"):
+                    tz = trailing_lock_zone(net, st.get("trail_peak_net", 0), st["spent"], BTC_P, lock_need)
+                    zone, floor_net, hard_net = tz["zone"], tz["floor_net"], tz["hard_net"]
+                    wcnt, flags = weak_signals_count(sym, sig, st, wc, hs, chg5, net)
                     h_ok, _ = hunters_ok(sig)
                     still_strong = wc >= 70 and sig.get("direction") == "LONG" and h_ok and bool(sig.get("good_pump")) and (chg5 or 0) > 0
-                    if still_strong:
+                    if zone == "BREATHE":
                         WEAK_WATCH[sym] = 0
-                        log(f"[HOLD STRONG] {sym} Locked but still strong World {wc}% Hunters {hs}/9 GoodPump {sig.get('good_pump')} Chg5 {chg5}% - HOLD to real TP ${tp_price:.4f}")
-                    else:
-                        wcnt, flags = weak_signals_count(sym, sig, st, wc, hs, chg5, net)
-                        if wcnt >= 2:
+                        log(f"[TRAIL BREATHE] {sym} Net ${net:.2f} ConfirmedPeak ${st.get('trail_peak_net',0):.2f} Floor ${floor_net:.2f} Breathe ${tz['breathe_usd']:.2f} Strong {still_strong} - hold, market fit make up")
+                    elif zone == "WARNING":
+                        if still_strong or wcnt < 2:
+                            WEAK_WATCH[sym] = 0
+                            log(f"[TRAIL WARNING-HOLD] {sym} Net ${net:.2f} below Floor ${floor_net:.2f} but Weak {wcnt}/4 Strong {still_strong} - na wick, no TP")
+                        else:
                             WEAK_WATCH[sym] += 1
-                            log(f"[WEAK WATCH] {sym} {WEAK_WATCH[sym]}/2 Weak {wcnt}/4 {flags} Net ${net:.2f} Peak ${st['peak_net']:.2f} - dey confirm, no panic")
+                            log(f"[TRAIL WARNING] {sym} {WEAK_WATCH[sym]}/2 Net ${net:.2f} Floor ${floor_net:.2f} Weak {wcnt}/4 {flags} - Weak TP dey confirm")
                             if WEAK_WATCH[sym] >= 2:
-                                if fut_close(sym, st["qty"]): DAY_PROFIT += net; DAY_TRADES += 1; remaining += st["margin"] + net; log(f"[WEAK TP V9 TIGHT] {sym} Secured + 2 signals + 2 polls confirm - TP early Profit ${net:.2f} no wait SL"); log_win_loss(sym, "FUT-WEAK", net, True, up); clear(sym, st["legacy"], was_sl=False)
+                                if fut_close(sym, st["qty"]): DAY_PROFIT += net; DAY_TRADES += 1; remaining += st["margin"] + net; log(f"[WEAK TP TRAIL] {sym} Floor break + 2 weak + 2 polls - Profit ${net:.2f}"); log_win_loss(sym, "FUT-WEAK", net, True, up); clear(sym, st["legacy"], was_sl=False)
+                    else:
+                        if wcnt >= 1 or net <= lock_need:
+                            log(f"[TRAIL HARD] {sym} Net ${net:.2f} Hard ${hard_net:.2f} Secured ${lock_need:.2f} Weak {wcnt}/4 {flags} - protect profit now, no wait dump steal am")
+                            if fut_close(sym, st["qty"]): DAY_PROFIT += net; DAY_TRADES += 1; remaining += st["margin"] + net; log(f"[WEAK TP HARD] {sym} Profit ${net:.2f}"); log_win_loss(sym, "FUT-WEAK", net, net > 0, up); clear(sym, st["legacy"], was_sl=False)
                         else:
                             WEAK_WATCH[sym] = 0
-                            log(f"[HOLD LOCKED] {sym} Net ${net:.2f} Peak ${st['peak_net']:.2f} Weak {wcnt}/4 need 2 - wait, no weak trigger yet")
+                            log(f"[TRAIL HARD-HOLD] {sym} Net ${net:.2f} Hard ${hard_net:.2f} Weak {wcnt}/4 - still no weak confirm, hold small")
                 else:
                     log(f"[HOLD FUT] {sym} Avg {st['avg']:.4f} Price {price:.4f} Up {up*100:.3f}% Net ${net:.2f} TP {tp_need*100:.2f}% SL -{sl_need*100:.2f}% | Wicks {wicks:.1f}")
             else:
@@ -399,7 +418,7 @@ while True:
             tp_p = price * (1 + tp_need); sl_p = price * (1 - sl_need); wicks = wicks_to_tp(price, tp_p, BTC_P)
             log(f"[PICK FUT] {sym} World {sig.get('world_cert')}% | {reason} | TP {tp_need*100:.2f}% (${rung:.0f}) SL -{sl_need*100:.2f}% | Qty {qty} Margin ${margin:.2f} Bal ${BAL:.2f} Rem ${remaining:.2f} Reserve ${RESERVE_NOW:.2f}")
             if fut_open(sym, qty, tp_p, sl_p):
-                remaining -= margin; STATE[sym].update({"mode": "FUT", "avg": price, "qty": qty, "spent": qty * price, "margin": margin, "last_buy": price, "enter_by": f"WORLD+HUNTER {sig.get('world_cert')}% {hs}/9", "tp": tp_p, "sl": sl_p, "cool": 0, "peak_net": 0, "locked": False, "lock_need": 0.0, "hunter_entry": hs, "pre_qty": 0, "pre_tp": 0, "pre_sl": 0})
+                remaining -= margin; STATE[sym].update({"mode": "FUT", "avg": price, "qty": qty, "spent": qty * price, "margin": margin, "last_buy": price, "enter_by": f"WORLD+HUNTER {sig.get('world_cert')}% {hs}/9", "tp": tp_p, "sl": sl_p, "cool": 0, "peak_net": 0, "locked": False, "lock_need": 0.0, "hunter_entry": hs, "pre_qty": 0, "pre_tp": 0, "pre_sl": 0, "trail_peak_net": 0, "peak_candidate_net": 0, "peak_candidate_polls": 0})
                 log(f"[ENTRY FUT] {sym} LONG World {sig.get('world_cert')}% Hunters {hs}/9 GoodPump {sig.get('good_pump')} | Entry ${price:.4f} Qty {qty} Margin ${margin:.2f} | TP ${tp_p:.4f} (+{tp_need*100:.2f}%) SL ${sl_p:.4f} (-{sl_need*100:.2f}%) | Wicks {wicks:.1f} | Rem ${remaining:.2f}")
         for _, sym, price, decision, reason, sig, hs, chg5 in spot_cands:
             st = STATE[sym]
