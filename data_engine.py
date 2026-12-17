@@ -1,6 +1,7 @@
-# DATA ENGINE V9 FINAL + LIVE WEIGHTS - BRAIN ONLY - LONG ONLY - LIVE PER-COIN
+# DATA ENGINE V9 FINAL + LIVE WEIGHTS + TRAILING LOCK - BRAIN ONLY - LONG ONLY - LIVE PER-COIN
 # V9 FINAL: World = Macro 60% + Live Ongoing 40%. Weights = LIVE correlation, no hardcode price.
 # Hunter LONG only. GoodPump + Session individual. Liq = coin own symbol.
+# Trailing Lock: Breathe $150 wick room, Hard extra $100 wick room, % per coin individual.
 import time, requests, csv, io, datetime, re
 try:
     from bybit_client import bybit_get
@@ -400,6 +401,21 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
         "no_new_low": no_new_low, "is_big": is_big, "fast_long": fast_long, "fast_score": fast_score,
         "good_pump": gp["good_pump"], "good_pump_info": gp, "session_long": session_long,
         "real_min": _rm, "real_min_base_prec": _bp, "real_min_tick": _tk, "real_min_qty": _mq, "real_min_price": _mp, "real_min_spread": _sp}
+
+def trailing_lock_zone(net, confirmed_peak_net, spent, btc_price, secured_need):
+    if spent <= 0 or btc_price <= 0:
+        return {"zone": "NONE", "floor_net": secured_need, "hard_net": secured_need, "breathe_usd": 0}
+    breathe_usd = spent * (150.0 / btc_price)
+    hard_room_usd = spent * (100.0 / btc_price)
+    floor_net = max(secured_need, confirmed_peak_net - breathe_usd)
+    hard_net = max(secured_need, floor_net - hard_room_usd)
+    if net >= floor_net:
+        zone = "BREATHE"
+    elif net > hard_net:
+        zone = "WARNING"
+    else:
+        zone = "HARD_PROTECT"
+    return {"zone": zone, "floor_net": round(floor_net, 4), "hard_net": round(hard_net, 4), "breathe_usd": round(breathe_usd, 4)}
 
 def get_price_and_candles(s="BTCUSDT"): return price_live(s), klines(s, "1", 60)
 if __name__ == "__main__":
