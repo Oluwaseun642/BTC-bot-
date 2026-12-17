@@ -10,7 +10,19 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from bybit_client import bybit_get, bybit_post
 from data_engine import get_signal, get_price_and_candles, fetch_real_min_bybit, trailing_lock_zone
 
-def log(m): print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
+_bal_cache = {'v': 0.0, 't': 0}
+def live_bal():
+    now = time.time()
+    if now - _bal_cache['t'] >= 60:
+        _bal_cache['t'] = now
+        try:
+            v = bal()
+            if v > 0 or _bal_cache['v'] == 0:
+                _bal_cache['v'] = v
+        except Exception:
+            pass
+    return _bal_cache['v']
+def log(m): print(f"[{time.strftime('%H:%M:%S')}] [Bal ${live_bal():.2f}] {m}", flush=True)
 
 COINS = ["XAUTUSDT","BTCUSDT","ETHUSDT","SUIUSDT","SOLUSDT","BNBUSDT","XRPUSDT","LINKUSDT","HYPEUSDT","AVAXUSDT","DOGEUSDT"]
 COIN = {s: s.replace("USDT","") for s in COINS}
