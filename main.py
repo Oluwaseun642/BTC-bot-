@@ -1,4 +1,4 @@
-# MAIN V9 FINAL + LIVE WEIGHTS + TRAILING LOCK - FUT LONG 50x + SPOT DIP - Brain = data_engine V9 FINAL
+# MAIN V9 FINAL + LIVE WEIGHTS + TRAILING LOCK - FUT LONG 50x + SPOT DIP - Brain = data_engine V9.1
 # ENTRY: World (Macro 60% + Live 40%) >= Per-Coin Need (60-70%) OR Compensation (Need-5% + Hunter 8/9 + Vol 3x)
 # + Hunter LONG >=6/9 + GoodPump True + SessionLong True. Monster 2 polls / Good 3 polls. No max FUT.
 # WEAK TP TRAILING: Secured = Fee+Spread+Funding+$0.30. Confirmed peak 2 polls. Breathe $150 wick room.
@@ -347,7 +347,8 @@ while True:
         if time.time() - LAST_SCAN_LOG > 60:
             LAST_SCAN_LOG = time.time()
             for _wc, _sym, _price, _dec, _reason, _sig, _hs, _chg5 in scored[:3]:
-                log(f"[SCAN] {_sym} {_dec} World {_wc}%/{WORLD_NEED.get(_sym,70)}% {_sig.get('direction')} Hunter {_hs}/9 {_sig.get('hunt_dir')} GoodPump {_sig.get('good_pump')} Session {_sig.get('session_long')} Vol {_sig.get('vol_ratio')}x Chg5 {_chg5}% Price {_price:.4f}")
+                _w = _sig.get('world') or {}
+                log(f"[SCAN] {_sym} {_dec} World {_wc}%/{WORLD_NEED.get(_sym,70)}% Macro {_sig.get('macro_cert')}% Live {_sig.get('live_cert')}% {_sig.get('direction')} Hunter {_hs}/9 {_sig.get('hunt_dir')} GoodPump {_sig.get('good_pump')} Session {_sig.get('session_long')} Vol {_sig.get('vol_ratio')}x Chg5 {round(_chg5 or 0,3)}% Price {_price:.4f} | DXY {_w.get('DXY')} NQ {_w.get('NQ')} SPX {_w.get('SPX')} GOLD {_w.get('GOLD')} US10Y {_w.get('US10Y')} VIX {_w.get('VIX')}")
         open_count = 0
         for _, sym, price, decision, reason, sig, hs, chg5 in scored:
             st = STATE[sym]
