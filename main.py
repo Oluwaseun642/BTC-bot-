@@ -1,10 +1,9 @@
-# MAIN V9.3 PER-COIN + LIVE WEIGHTS + TRAILING LOCK - FUT LONG 50x + SPOT DIP - Brain = data_engine V9.2
-# ENTRY: World (Macro 40% + Live 60%) >= Per-Coin Need (60-70%)
-# OR Compensation (Need-5% + Hunter 7/9 + Vol per-coin+0.5)
-# OR LIVE PUMP per-coin: Live>=80% + Hunter>=6/9 + Vol/Chg5 per COIN_RULES + World>=40%
-# Strong Hunter>=8: Chg5 need lower per coin. + GoodPump + SessionLong. Monster 2 polls / Good 3 polls.
-# WEAK TP TRAILING: Secured = Fee+Spread+Funding+$0.30. Confirmed peak 2 polls. Breathe $150 wick room.
-# SPOT: Dip -1.5%, TP over fees, DCA -0.8%/-1.6%/-2.4%, No SL. USDT.D Guard.
+# MAIN V9.4 SPEED + PER-COIN + TRAILING LOCK - FUT LONG 50x + SPOT DIP - Brain = data_engine V9.4
+# V9.4: sync_live throttle 20s (no position), Hunter>=8 confirm 2 polls, PUMP fail decay -1 no reset 0, Loop time log.
+# ENTRY: World (Macro40+Live60) >= Per-Coin Need OR Comp (Need-5+Hunter7+Vol per-coin+0.5)
+# OR LIVE PUMP per-coin COIN_RULES. + Hunter>=6 + GoodPump + SessionLong.
+# WEAK TP TRAILING: Secured Fee+Spread+Funding+$0.30. Breathe $150, Hard $100.
+# SPOT: Dip -1.5%, TP over fees, DCA, No SL. USDT.D Guard.
 import os, time, threading, traceback, datetime, math, requests
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from bybit_client import bybit_get, bybit_post
@@ -34,7 +33,6 @@ PUMP_WATCH = {s: 0 for s in COINS}
 WEAK_WATCH = {s: 0 for s in COINS}
 USDT_D_LAST, USDT_D_RISING = 0.0, False
 WORLD_NEED = {"BTCUSDT": 70, "ETHUSDT": 70, "SOLUSDT": 65, "SUIUSDT": 65, "HYPEUSDT": 65, "AVAXUSDT": 65, "LINKUSDT": 65, "DOGEUSDT": 62, "XRPUSDT": 62, "XAUTUSDT": 60, "BNBUSDT": 60}
-# V9.3 per-coin LIVE PUMP rules: chg = Chg5 need, chg_strong = Hunter>=8, vol = Vol need, live = Live need
 COIN_RULES = {
  "XAUTUSDT": {"chg": 0.05, "chg_strong": 0.03, "vol": 1.1, "live": 80},
  "BTCUSDT":  {"chg": 0.10, "chg_strong": 0.07, "vol": 1.3, "live": 80},
@@ -54,6 +52,7 @@ DAY_PROFIT, DAY_TRADES, CUR_DAY, LAST_MIN_LOG = 0, 0, datetime.datetime.now().da
 DEPLOY_BAL, PROFIT_DEPLOY = 0.0, 0.0
 WINS, LOSSES = 0, 0
 LAST_SCAN_LOG = 0
+LAST_SYNC_LOG = 0
 
 def bal(coin="USDT"):
     try:
@@ -188,7 +187,6 @@ def decide_v9(sym, sig, usdt_rising):
     if not per_coin_pass and wd == "LONG" and good and sess and h_ok:
         if wc >= need - 5 and hs >= 7 and vol >= rule["vol"] + 0.5:
             per_coin_pass = True
-    # V9.3 LIVE PUMP override per-coin
     if not per_coin_pass and good and sess and h_ok:
         if live >= rule["live"] and hs >= 6 and vol >= rule["vol"] and chg5 > chg_need and wc >= 40:
             per_coin_pass = True
@@ -294,7 +292,7 @@ def sync_live():
     except Exception as e: log(f"[SYNC-FUT FAIL] {e}")
 
 def reset(sym):
-    log(f"[RESET] {sym} Legacy closed, now on V9.3 PER-COIN + TRAILING LOCK")
+    log(f"[RESET] {sym} Legacy closed, now on V9.4 SPEED PER-COIN + TRAILING LOCK")
     STATE[sym] = {"mode": "", "avg": 0, "qty": 0, "spent": 0, "margin": 0, "last_buy": 0, "last_tp": 0, "last_tp_price": 0, "enter_by": "", "dca": 0, "tp": 0, "sl": 0, "cool": time.time() + COOL_TP, "legacy": False, "peak_net": 0, "locked": False, "lock_need": 0.0, "hunter_entry": 0, "pre_qty": 0, "pre_tp": 0, "pre_sl": 0, "trail_peak_net": 0, "peak_candidate_net": 0, "peak_candidate_polls": 0}
     PUMP_WATCH[sym] = 0; WEAK_WATCH[sym] = 0
 
@@ -319,17 +317,19 @@ threading.Thread(target=ping, daemon=True).start()
 
 TOTAL_NEED = sync_mins()
 DEPLOY_BAL = bal()
-log(f"START MAIN V9.3 PER-COIN + TRAILING LOCK Bal ${DEPLOY_BAL:.2f} | 11 coins FUT LONG 50x + SPOT DIP | World Macro40+Live60 OR Comp OR LIVE PUMP per-coin Chg/Vol | Hunters LONG>=6/9 + GoodPump + SessionLong | Monster 2 polls / Good 3 polls | No Max FUT | USDT.D Guard | Poll {POLL}s")
-sync_live()
+log(f"START MAIN V9.4 SPEED PER-COIN + TRAILING LOCK Bal ${DEPLOY_BAL:.2f} | 11 coins FUT LONG 50x + SPOT DIP | World Macro40+Live60 OR Comp OR LIVE PUMP per-coin | Hunter>=8 confirm 2 polls, fail decay -1 | No Max FUT | USDT.D Guard | Poll {POLL}s")
+sync_live(); LAST_SYNC_LOG = time.time()
 
 while True:
     try:
+        LOOP_T0 = time.time()
         if os.getenv("PAUSE_BOT") == "1": time.sleep(POLL); continue
         today = datetime.datetime.now().day
         if today != CUR_DAY: log(f"[DAILY] Profit ${DAY_PROFIT:.2f} Trades {DAY_TRADES} Wins {WINS} Losses {LOSSES} WinRate {win_rate():.1f}%"); CUR_DAY, DAY_PROFIT, DAY_TRADES = today, 0, 0
         BAL = bal(); PROFIT_DEPLOY = BAL - DEPLOY_BAL
         if time.time() - LAST_MIN_LOG > 120: LAST_MIN_LOG = time.time(); sync_mins(); usdt_dominance()
-        sync_live()
+        if any(STATE[s]["mode"] != "" for s in COINS) or time.time() - LAST_SYNC_LOG > 20:
+            LAST_SYNC_LOG = time.time(); sync_live()
         BTC_P = btc_price(); remaining = BAL; scored = []
         RESERVE_NOW = dyn_reserve()
         usdt_rising = USDT_D_RISING
@@ -345,12 +345,12 @@ while True:
             if decision == "FUT_CAND":
                 if STATE[sym]["mode"] == "":
                     PUMP_WATCH[sym] += 1
-                    need = 2 if monster else 3
+                    need = 2 if monster or hs >= 8 else 3
                     if PUMP_WATCH[sym] == 1:
                         _sp = sig.get("spread_pct") or 0.05; _tpn, _r = tp_calc(_sp, BTC_P, True); _sln = sl_pct(BTC_P)
                         _q = fut_qty_per_coin(sym, price)
                         STATE[sym].update({"pre_qty": _q, "pre_tp": price * (1 + _tpn), "pre_sl": price * (1 - _sln)})
-                    log(f"[PUMP WATCH] {sym} {PUMP_WATCH[sym]}/{need} {'MONSTER' if monster else 'GOOD'} World {wc}% Macro {sig.get('macro_cert')}% Live {sig.get('live_cert')}% Hunters {hs}/9 GoodPump {sig.get('good_pump')} SessionLong {sig.get('session_long')} Vol {sig.get('vol_ratio')}x Chg5 {round(chg5 or 0,3)}% - dey confirm")
+                    log(f"[PUMP WATCH] {sym} {PUMP_WATCH[sym]}/{need} {'MONSTER' if monster else 'STRONG' if hs >= 8 else 'GOOD'} World {wc}% Macro {sig.get('macro_cert')}% Live {sig.get('live_cert')}% Hunters {hs}/9 GoodPump {sig.get('good_pump')} SessionLong {sig.get('session_long')} Vol {sig.get('vol_ratio')}x Chg5 {round(chg5 or 0,3)}% - dey confirm")
                     if PUMP_WATCH[sym] < need:
                         decision = "WAIT_PUMP"
                     else:
@@ -361,12 +361,15 @@ while True:
                     decision = "WAIT"
             else:
                 if PUMP_WATCH[sym] > 0 and decision != "WAIT_PUMP":
-                    log(f"[PUMP FAKE] {sym} pump die - World {wc}% Hunters {hs}/9 GoodPump {sig.get('good_pump')} - reset 0, no enter")
-                    PUMP_WATCH[sym] = 0
+                    PUMP_WATCH[sym] = max(0, PUMP_WATCH[sym] - 1)
+                    if PUMP_WATCH[sym] == 0:
+                        log(f"[PUMP FAKE] {sym} pump die - World {wc}% Hunters {hs}/9 GoodPump {sig.get('good_pump')} - reset 0, no enter")
+                    else:
+                        log(f"[PUMP DECAY] {sym} one poll fail - watch drop to {PUMP_WATCH[sym]}, World {wc}% Hunters {hs}/9 GoodPump {sig.get('good_pump')} Chg5 {round(chg5 or 0,3)}%")
             if decision == "WAIT_USDT": log(f"[USDT.D PAUSE] {sym} World {wc}% Hunters {hs}/9 but USDT.D rising - FUT pause, Spot only")
             reason = f"World {wc}% {wd} Macro {sig.get('macro_cert')}% Live {sig.get('live_cert')}% | Hunter {hs}/9 {sig.get('hunt_dir')} | GoodPump {sig.get('good_pump')} Session {sig.get('session_long')} Vol {sig.get('vol_ratio')}x | Chg5 {round(chg5 or 0,3)}% | Mom {sig.get('mom_dir')} {sig.get('mom_score')}/4 | Chg1h {sig.get('chg1h')}%"
             scored.append((wc, sym, price, decision, reason, sig, hs, chg5))
-        if not scored: log("[WAIT] No signal"); time.sleep(POLL); continue
+        if not scored: log(f"[WAIT] No signal Loop {time.time()-LOOP_T0:.1f}s"); time.sleep(POLL); continue
         scored.sort(key=lambda x: -x[0])
         if time.time() - LAST_SCAN_LOG > 60:
             LAST_SCAN_LOG = time.time()
@@ -475,6 +478,6 @@ while True:
             if spot_buy(sym, spot_amt_now):
                 remaining -= spot_amt_now; time.sleep(2); after = bal(COIN[sym]); bought = max(0, after - before)
                 if bought > 0: STATE[sym].update({"mode": "SPOT", "avg": price, "qty": bought, "spent": spot_amt_now, "last_buy": price, "enter_by": "SPOT-DIP", "dca": 0, "cool": 0, "tp": tp_p}); log(f"[ENTRY SPOT] {sym} DIP | Entry ${price:.4f} Qty {bought} ${spot_amt_now:.2f} | TP ${tp_p:.4f} (+{tp_need_spot*100:.2f}%) No SL | Wicks {wicks:.1f} | Rem ${remaining:.2f}")
-        if not fut_cands and not spot_cands: log(f"[WAIT-ALL] Nothing dey pump, nothing dey dump. Open {open_count} Wins {WINS} Losses {LOSSES} WinRate {win_rate():.1f}% Reserve ${RESERVE_NOW:.2f} USDT.D Rising {USDT_D_RISING}")
+        if not fut_cands and not spot_cands: log(f"[WAIT-ALL] Nothing dey pump, nothing dey dump. Open {open_count} Wins {WINS} Losses {LOSSES} WinRate {win_rate():.1f}% Reserve ${RESERVE_NOW:.2f} USDT.D Rising {USDT_D_RISING} Loop {time.time()-LOOP_T0:.1f}s")
         time.sleep(POLL)
     except Exception as e: log(f"[ERR] {e}"); traceback.print_exc(); time.sleep(POLL)
