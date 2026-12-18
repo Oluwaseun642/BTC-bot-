@@ -1,9 +1,7 @@
-# DATA ENGINE V9.1 + LIVE WEIGHTS + TRAILING LOCK - BRAIN ONLY - LONG ONLY - LIVE PER-COIN
-# V9.1 FIXES: Vol = closed candle + pro-rated current (no incomplete-candle bug).
-# Direction LONG from 50% (compensation fit work). Session independent, weekend no be total block.
-# Hunter 6/9 reachable for real pump: OB/CVD + Vol + Chg5 + Session. GoodPump Vol 1.2x big / 1.4x alts.
-# World = Macro 60% + Live Ongoing 40%. Weights = LIVE correlation, no hardcode price.
-# Trailing Lock: Breathe $150 wick room, Hard extra $100 wick room, % per coin individual.
+# DATA ENGINE V9.2 + LIVE WEIGHTS + TRAILING LOCK - BRAIN ONLY - LONG ONLY - LIVE PER-COIN
+# V9.2: World = Macro 40% + Live 60%. Macro neutral = half point. Missing macro data excluded, no punish.
+# V9.1: Vol = closed candle + pro-rated current. Direction LONG from 50%. Session independent, weekend no block.
+# Hunter 6/9 reachable. GoodPump Vol 1.2x big / 1.4x alts.
 import time, requests, csv, io, datetime, re
 try:
     from bybit_client import bybit_get
@@ -150,7 +148,6 @@ def regions(w):
     return {"ASIA": a, "EUROPE": e, "USX": u, "ASIA_DIR": dr(a), "EUROPE_DIR": dr(e), "USX_DIR": dr(u), "SESSION": s, "WEEKEND": wk, "ACTIVE": active}
 
 def session_long_check(R, spike_ratio):
-    # V9.1: independent of Hunter. Weekend no be total block.
     keys = R["ACTIVE"] if R["ACTIVE"] else ["ASIA", "EUROPE", "USX"]
     dirs = [R.get(f"{k}_DIR") for k in keys]
     if "LONG" in dirs: return True
@@ -206,15 +203,6 @@ def news_live():
 
 def liq_map(price, symbol="BTCUSDT", O=None, C=None, fund=None):
     O = O or {}; C = C or {}
-    lo = sh = 0; srcs = []
-    d = _get(f"https://fapi.binance.com/fapi/v1/allForceOrders?symbol={symbol}&limit=100", t=5)
-    if d:
-        try:
-            lo += sum(float(x["origQty"]) for x in d if x["side"] == "SELL"); sh += sum(float(x["origQty"]) for x in d if x["side"] == "BUY"); srcs.append("binance")
-        except Exception: pass
-    tot = (lo + sh) * (price or 0)
-    if tot > 100000 and srcs:
-        return {"total": tot, "dom": "HUNT_LONGS_FIRST" if lo > sh else "HUNT_SHORTS_FIRST", "src": "+".join(srcs), "long": lo * (price or 0), "short": sh * (price or 0)}
     if O.get("bias") == "BID_WALL_STRONG" and C.get("ag") == "BUY": return {"total": 0, "dom": "HUNT_SHORTS_FIRST", "src": "proxy-ob-cvd", "long": 0, "short": 0}
     if O.get("bias") == "ASK_WALL_STRONG" and C.get("ag") == "SELL": return {"total": 0, "dom": "HUNT_LONGS_FIRST", "src": "proxy-ob-cvd", "long": 0, "short": 0}
     if fund is not None and fund < -0.01 and C.get("ag") == "BUY": return {"total": 0, "dom": "HUNT_SHORTS_FIRST", "src": "proxy-funding", "long": 0, "short": 0}
@@ -271,7 +259,6 @@ def funding(s):
     except Exception: return None
 
 def vol_spike(k1):
-    # V9.1: last CLOSED candle vs avg of 19 before am, plus pro-rated current candle.
     if len(k1) < 22: return False, 0
     try:
         avg = sum(x.get("v", 0) for x in k1[-21:-2]) / 19
@@ -288,15 +275,13 @@ def vol_spike(k1):
 
 def no_new_low_check(k1):
     if len(k1) < 4: return True
-    prev_low = k1[-4]["l"]
-    return min(x["l"] for x in k1[-3:]) >= prev_low * (1 - 0.0002)
+    return min(x["l"] for x in k1[-3:]) >= k1[-4]["l"] * (1 - 0.0002)
 
 def good_pump_check(k1, symbol, session_long):
     vol_need = 1.1 if symbol == "XAUTUSDT" else 1.2 if symbol in ("BTCUSDT", "ETHUSDT") else 1.4
     _, ratio = vol_spike(k1)
-    vol_ok = ratio >= vol_need
     nnl = no_new_low_check(k1)
-    good = bool(vol_ok and nnl and session_long)
+    good = bool(ratio >= vol_need and nnl and session_long)
     return {"good_pump": good, "vol_ratio": ratio, "vol_need": vol_need, "no_new_low": nnl, "session_long": bool(session_long)}
 
 def get_signal(price=0, candles=None, symbol="BTCUSDT"):
@@ -308,8 +293,7 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
     if k1 and isinstance(k1[0], (list, tuple)): k1 = [{"o": float(x[1]), "h": float(x[2]), "l": float(x[3]), "c": float(x[4]), "t": int(x[0]), "v": float(x[5]) if len(x) > 5 else 0} for x in k1]
     k15 = klines(symbol, "15", 96)
     w = world(); R = regions(w); fng = fear(); fund = funding(symbol); rv = rsi(k15); al, ah = asia(k15)
-    O = ob(symbol)
-    C = cvd_from_k1(k1)
+    O = ob(symbol); C = cvd_from_k1(k1)
     L = liq_map(price, symbol, O, C, fund); N = news_live()
     chg5 = (k1[-1]["c"] - k1[-6]["c"]) / k1[-6]["c"] * 100 if len(k1) >= 6 and k1[-6]["c"] else None
     chg60 = (k1[-1]["c"] - k1[0]["c"]) / k1[0]["c"] * 100 if len(k1) >= 2 and k1[0]["c"] else None
@@ -318,26 +302,27 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
     session_long = session_long_check(R, spike_ratio)
     wt = live_weights(symbol, w, chg60)
     pc_long = 0.0; pc_total = 0.0; rs = []
-    for _key, _is_long in [("DXY", w.get("DXY") is not None and w["DXY"] < -0.05), ("NQ", w.get("NQ") is not None and w["NQ"] > 0.05), ("SPX", w.get("SPX") is not None and w["SPX"] > 0.05), ("GOLD", w.get("GOLD") is not None and w["GOLD"] > 0.05), ("US10Y", w.get("US10Y") is not None and w["US10Y"] < -0.5), ("VIX", w.get("VIX") is not None and w["VIX"] < -0.5)]:
+    # V9.2 macro: None excluded, neutral half point
+    for _key, _val, _long_below, _thr in [("DXY", w.get("DXY"), True, 0.05), ("NQ", w.get("NQ"), False, 0.05), ("SPX", w.get("SPX"), False, 0.05), ("GOLD", w.get("GOLD"), False, 0.05), ("US10Y", w.get("US10Y"), True, 0.5), ("VIX", w.get("VIX"), True, 0.5)]:
+        if _val is None: continue
         _wgt = wt.get(_key, 1.0); pc_total += _wgt
-        if _is_long: pc_long += _wgt
-    macro_cert = round(pc_long / pc_total * 100, 1) if pc_total > 0 else 0
-    live_pts = 0; live_tot = 5
+        if abs(_val) <= _thr: pc_long += _wgt * 0.5
+        elif (_val < 0) == _long_below: pc_long += _wgt
+    macro_cert = round(pc_long / pc_total * 100, 1) if pc_total > 0 else 50.0
+    live_pts = 0
     if chg5 is not None and chg5 > 0: live_pts += 1
     if chg60 is not None and chg60 > 0: live_pts += 1
     if spike: live_pts += 1
     if C["ag"] == "BUY": live_pts += 1
     if fund is not None and fund < 0.02: live_pts += 1
-    live_cert = round(live_pts / live_tot * 100, 1)
-    world_cert = round(macro_cert * 0.6 + live_cert * 0.4, 1)
+    live_cert = round(live_pts / 5 * 100, 1)
+    world_cert = round(macro_cert * 0.4 + live_cert * 0.6, 1)
     direction = "LONG" if world_cert >= 50 else "NONE"
     cert = world_cert; agree = round(pc_long, 1); tot = round(pc_total, 1)
     rs.append(f"Per-Coin World {world_cert}% {direction} (Macro {macro_cert}% + Live {live_cert}%) LiveW {wt}")
-    # V9.1 Hunter: 6 reachable for real pump, quiet market still low.
     sc = 0; hrs = []; dom = L["dom"]; hd = "NONE"
     if dom == "HUNT_SHORTS_FIRST":
         sc += 2; hd = "LONG"; hrs.append(f"Liq {dom} +2 [{L['src']}]")
-        if L["total"] > 2000000: sc += 1; hrs.append("Liq >2M +1")
     if O["bias"] == "BID_WALL_STRONG" and C["ag"] == "BUY":
         sc += 2; hd = "LONG"; hrs.append("OB Bid + CVD BUY +2")
     else:
@@ -426,14 +411,9 @@ def trailing_lock_zone(net, confirmed_peak_net, spent, btc_price, secured_need):
     hard_room_usd = spent * (100.0 / btc_price)
     floor_net = max(secured_need, confirmed_peak_net - breathe_usd)
     hard_net = max(secured_need, floor_net - hard_room_usd)
-    if net >= floor_net:
-        zone = "BREATHE"
-    elif net > hard_net:
-        zone = "WARNING"
-    else:
-        zone = "HARD_PROTECT"
+    zone = "BREATHE" if net >= floor_net else "WARNING" if net > hard_net else "HARD_PROTECT"
     return {"zone": zone, "floor_net": round(floor_net, 4), "hard_net": round(hard_net, 4), "breathe_usd": round(breathe_usd, 4)}
 
 def get_price_and_candles(s="BTCUSDT"): return price_live(s), klines(s, "1", 60)
 if __name__ == "__main__":
-    p = price_live(); s = get_signal(p, symbol="BTCUSDT"); print(f"${p} World {s['world_cert']}% (Macro {s['macro_cert']}% + Live {s['live_cert']}%) {s['direction']} Hunt {s['hunt_dir']} {s['hunt_score']}/9 GoodPump {s['good_pump']} SessionLong {s['session_long']} Vol {s['vol_ratio']}x LiveW {s['live_weights']} Spread {s['spread_pct']}% Mom {s['mom_dir']} {s['mom_score']}/4 Fast {s['fast_long']} RealMin {s.get('real_min')}")
+    p = price_live(); s = get_signal(p, symbol="BTCUSDT"); print(f"${p} World {s['world_cert']}% (Macro {s['macro_cert']}% + Live {s['live_cert']}%) {s['direction']} Hunt {s['hunt_dir']} {s['hunt_score']}/9 GoodPump {s['good_pump']} SessionLong {s['session_long']} Vol {s['vol_ratio']}x")
