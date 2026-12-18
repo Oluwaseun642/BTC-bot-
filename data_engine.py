@@ -1,6 +1,8 @@
-# DATA ENGINE V9 FINAL + LIVE WEIGHTS + TRAILING LOCK - BRAIN ONLY - LONG ONLY - LIVE PER-COIN
-# V9 FINAL: World = Macro 60% + Live Ongoing 40%. Weights = LIVE correlation, no hardcode price.
-# Hunter LONG only. GoodPump + Session individual. Liq = coin own symbol.
+# DATA ENGINE V9.1 + LIVE WEIGHTS + TRAILING LOCK - BRAIN ONLY - LONG ONLY - LIVE PER-COIN
+# V9.1 FIXES: Vol = closed candle + pro-rated current (no incomplete-candle bug).
+# Direction LONG from 50% (compensation fit work). Session independent, weekend no be total block.
+# Hunter 6/9 reachable for real pump: OB/CVD + Vol + Chg5 + Session. GoodPump Vol 1.2x big / 1.4x alts.
+# World = Macro 60% + Live Ongoing 40%. Weights = LIVE correlation, no hardcode price.
 # Trailing Lock: Breathe $150 wick room, Hard extra $100 wick room, % per coin individual.
 import time, requests, csv, io, datetime, re
 try:
@@ -16,7 +18,6 @@ _WORLD_CACHE = {"t": 0, "w": None}
 _NEWS_CACHE = {"t": 0, "n": None}
 _FNG_CACHE = {"t": 0, "v": None}
 
-# Base na only starting point. Live correlation go adjust am every loop. No hardcoded final weight.
 BASE_WEIGHTS = {
  "XAUTUSDT": {"DXY":2.0, "NQ":0.5, "SPX":0.5, "GOLD":1.0, "US10Y":1.5, "VIX":1.0},
  "BTCUSDT": {"DXY":2.0, "NQ":1.5, "SPX":1.0, "GOLD":1.0, "US10Y":1.0, "VIX":1.0},
@@ -148,6 +149,14 @@ def regions(w):
     active = [] if wk else ["ASIA"] if s == "ASIA" else ["EUROPE"] if s == "LONDON" else ["USX"]
     return {"ASIA": a, "EUROPE": e, "USX": u, "ASIA_DIR": dr(a), "EUROPE_DIR": dr(e), "USX_DIR": dr(u), "SESSION": s, "WEEKEND": wk, "ACTIVE": active}
 
+def session_long_check(R, spike_ratio):
+    # V9.1: independent of Hunter. Weekend no be total block.
+    keys = R["ACTIVE"] if R["ACTIVE"] else ["ASIA", "EUROPE", "USX"]
+    dirs = [R.get(f"{k}_DIR") for k in keys]
+    if "LONG" in dirs: return True
+    if R["WEEKEND"] and "SHORT" not in dirs and spike_ratio >= 1.4: return True
+    return False
+
 def fear():
     if _FNG_CACHE["v"] is not None and time.time() - _FNG_CACHE["t"] < 300:
         return _FNG_CACHE["v"]
@@ -262,24 +271,33 @@ def funding(s):
     except Exception: return None
 
 def vol_spike(k1):
-    if len(k1) < 20: return False, 0
+    # V9.1: last CLOSED candle vs avg of 19 before am, plus pro-rated current candle.
+    if len(k1) < 22: return False, 0
     try:
-        avg = sum(x.get("v", 0) for x in k1[-20:-1]) / 19
-        last = k1[-1].get("v", 0)
-        ratio = round(last / avg, 2) if avg > 0 else 0
-        return ratio >= 2.0, ratio
+        avg = sum(x.get("v", 0) for x in k1[-21:-2]) / 19
+        if avg <= 0: return False, 0
+        closed_ratio = k1[-2].get("v", 0) / avg
+        cur_ratio = 0
+        elapsed = (time.time() * 1000 - k1[-1].get("t", 0)) / 1000
+        if 10 <= elapsed <= 90:
+            projected = k1[-1].get("v", 0) * 60 / min(elapsed, 60)
+            cur_ratio = projected / avg
+        ratio = round(max(closed_ratio, cur_ratio), 2)
+        return ratio >= 1.5, ratio
     except Exception: return False, 0
 
+def no_new_low_check(k1):
+    if len(k1) < 4: return True
+    prev_low = k1[-4]["l"]
+    return min(x["l"] for x in k1[-3:]) >= prev_low * (1 - 0.0002)
+
 def good_pump_check(k1, symbol, session_long):
-    vol_need = 1.5 if symbol == "XAUTUSDT" else 1.8
+    vol_need = 1.1 if symbol == "XAUTUSDT" else 1.2 if symbol in ("BTCUSDT", "ETHUSDT") else 1.4
     _, ratio = vol_spike(k1)
     vol_ok = ratio >= vol_need
-    no_new_low = True
-    if len(k1) >= 4:
-        if min(x["l"] for x in k1[-3:]) < min(x["l"] for x in k1[-4:-3]) - 0.0001:
-            no_new_low = False
-    good = bool(vol_ok and no_new_low and session_long)
-    return {"good_pump": good, "vol_ratio": ratio, "vol_need": vol_need, "no_new_low": no_new_low, "session_long": bool(session_long)}
+    nnl = no_new_low_check(k1)
+    good = bool(vol_ok and nnl and session_long)
+    return {"good_pump": good, "vol_ratio": ratio, "vol_need": vol_need, "no_new_low": nnl, "session_long": bool(session_long)}
 
 def get_signal(price=0, candles=None, symbol="BTCUSDT"):
     if isinstance(price, (list, tuple)) and candles is None: candles, price = price, 0
@@ -297,6 +315,7 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
     chg60 = (k1[-1]["c"] - k1[0]["c"]) / k1[0]["c"] * 100 if len(k1) >= 2 and k1[0]["c"] else None
     chg1h = chg60 if chg60 is not None else 0.0
     spike, spike_ratio = vol_spike(k1)
+    session_long = session_long_check(R, spike_ratio)
     wt = live_weights(symbol, w, chg60)
     pc_long = 0.0; pc_total = 0.0; rs = []
     for _key, _is_long in [("DXY", w.get("DXY") is not None and w["DXY"] < -0.05), ("NQ", w.get("NQ") is not None and w["NQ"] > 0.05), ("SPX", w.get("SPX") is not None and w["SPX"] > 0.05), ("GOLD", w.get("GOLD") is not None and w["GOLD"] > 0.05), ("US10Y", w.get("US10Y") is not None and w["US10Y"] < -0.5), ("VIX", w.get("VIX") is not None and w["VIX"] < -0.5)]:
@@ -311,34 +330,34 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
     if fund is not None and fund < 0.02: live_pts += 1
     live_cert = round(live_pts / live_tot * 100, 1)
     world_cert = round(macro_cert * 0.6 + live_cert * 0.4, 1)
-    direction = "LONG" if world_cert >= 60 else "NONE"
+    direction = "LONG" if world_cert >= 50 else "NONE"
     cert = world_cert; agree = round(pc_long, 1); tot = round(pc_total, 1)
     rs.append(f"Per-Coin World {world_cert}% {direction} (Macro {macro_cert}% + Live {live_cert}%) LiveW {wt}")
-    sc = 0; hrs = []; dom = L["dom"]
-    hd = "LONG" if dom == "HUNT_SHORTS_FIRST" else "NONE"
+    # V9.1 Hunter: 6 reachable for real pump, quiet market still low.
+    sc = 0; hrs = []; dom = L["dom"]; hd = "NONE"
     if dom == "HUNT_SHORTS_FIRST":
-        sc += 2; hrs.append(f"Liq {dom} +2 [{L['src']}]")
-        if L["total"] > 5000000: sc += 2; hrs.append("Liq >5M +2")
-        elif L["total"] > 2000000: sc += 1; hrs.append("Liq >2M +1")
+        sc += 2; hd = "LONG"; hrs.append(f"Liq {dom} +2 [{L['src']}]")
+        if L["total"] > 2000000: sc += 1; hrs.append("Liq >2M +1")
     if O["bias"] == "BID_WALL_STRONG" and C["ag"] == "BUY":
-        sc += 2; hrs.append("OB Bid + CVD BUY +2"); hd = "LONG"
+        sc += 2; hd = "LONG"; hrs.append("OB Bid + CVD BUY +2")
     else:
-        if O["bias"] == "BID_WALL_STRONG": sc += 1; hrs.append("OB Bid +1"); hd = "LONG"
-        if C["ag"] == "BUY": sc += 1; hrs.append("CVD BUY +1"); hd = "LONG"
-    if spike and hd == "LONG":
+        if O["bias"] == "BID_WALL_STRONG": sc += 1; hd = "LONG"; hrs.append("OB Bid +1")
+        if C["ag"] == "BUY": sc += 1; hd = "LONG"; hrs.append("CVD BUY +1")
+    if spike:
         sc += 2; hrs.append(f"VOL SPIKE {spike_ratio}x +2")
-    if chg5 is not None and hd == "LONG" and chg5 > 0.1:
-        sc += 1; hrs.append(f"Price +{chg5:.2f}% follow hunter +1")
-    tgt = ah if hd == "LONG" else None
+        if chg5 is not None and chg5 > 0: hd = "LONG"
+    elif spike_ratio >= 1.2:
+        sc += 1; hrs.append(f"Vol {spike_ratio}x +1")
+        if chg5 is not None and chg5 > 0: hd = "LONG"
+    if chg5 is not None and chg5 > 0.1:
+        sc += 1; hrs.append(f"Chg5 +{chg5:.2f}% +1")
+        if world_cert >= 50: hd = "LONG"
+    tgt = ah
     dp = abs(price - tgt) / price * 100 if tgt and price else 9999
-    if tgt and dp <= 0.5: sc += 2; hrs.append(f"{dp:.2f}% to tgt +2")
-    elif tgt and dp <= 1.5: sc += 1; hrs.append(f"{dp:.2f}% to tgt +1")
-    session_long = False
-    if R["ACTIVE"]:
-        for k in R["ACTIVE"]:
-            if R.get(f"{k}_DIR") == "LONG" and hd == "LONG":
-                session_long = True
-        if session_long: sc += 1; hrs.append(f"Session {R['ACTIVE']} LONG +1")
+    if tgt and price < tgt and dp <= 0.5: sc += 2; hrs.append(f"{dp:.2f}% to AsiaHigh +2")
+    elif tgt and price < tgt and dp <= 1.5: sc += 1; hrs.append(f"{dp:.2f}% to AsiaHigh +1")
+    if session_long: sc += 1; hrs.append(f"Session {R['SESSION']} LONG +1")
+    if hd != "LONG": sc = min(sc, 3)
     sc = max(0, min(9, sc)); hlab = "CERTAIN" if sc >= 6 else "TIER2" if sc >= 4 else "MAYBE" if sc >= 3 else "NO_HUNT"
     if symbol not in PILE: PILE[symbol] = {"up": 0, "last": 0}
     P = PILE[symbol]; cool = 150 if spike else 300
@@ -365,9 +384,7 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
     min_move = round(0.2 + spread + 0.1, 3); tp1_need = 0.5; trade_ok = tp1_need > min_move
     rs.append(f"Fee guard {'OK' if trade_ok else 'SKIP'} spread {spread}% need {min_move}% TP1 {tp1_need}%")
     low_1h = min(x["l"] for x in k1[-60:]) if len(k1) >= 60 else min(x["l"] for x in k1) if k1 else price
-    no_new_low = True
-    if len(k1) >= 4:
-        if min(x["l"] for x in k1[-3:]) < min(x["l"] for x in k1[-4:-3]) - 0.0001: no_new_low = False
+    nnl = no_new_low_check(k1)
     is_big = symbol in ("BTCUSDT", "ETHUSDT", "XAUTUSDT")
     mom_thresh_spike = 1.5 if is_big else 2.0; mom_thresh_big = 2.5 if is_big else 3.5; mom_thresh_light = 1.0 if is_big else 1.5
     mom_score = 0; mom_dir = "NONE"
@@ -385,8 +402,8 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
     sweep_low = k1[-1]["l"] if done and sweep == "LONG" else low_1h
     reclaim_pct = (price - sweep_low) / sweep_low * 100 if sweep_low and sweep_low > 0 else 0.0
     v_pump = False; v_score = 0
-    if done and sweep == "LONG" and reclaim_pct >= 0.5 and spike and no_new_low: v_pump = True; v_score = 4
-    elif done and sweep == "LONG" and reclaim_pct >= 0.5 and no_new_low: v_pump = True; v_score = 3
+    if done and sweep == "LONG" and reclaim_pct >= 0.5 and spike and nnl: v_pump = True; v_score = 4
+    elif done and sweep == "LONG" and reclaim_pct >= 0.5 and nnl: v_pump = True; v_score = 3
     gp = good_pump_check(k1, symbol, session_long)
     _rm, _bp, _tk, _mq, _mp, _sp = fetch_real_min_bybit(symbol, ob_result=O)
     return {"cert": cert, "world_cert": world_cert, "macro_cert": macro_cert, "live_cert": live_cert, "direction": direction, "agree": agree, "total": tot,
@@ -398,7 +415,7 @@ def get_signal(price=0, candles=None, symbol="BTCUSDT"):
         "reasons": rs, "hunt_reasons": hrs, "k1_norm": k1, "symbol": symbol,
         "mom_score": mom_score, "mom_dir": mom_dir, "chg1h": round(chg1h, 3), "chg5": chg5, "chg60": chg60, "calm": calm,
         "low_1h": low_1h, "reclaim_pct": round(reclaim_pct, 3), "v_pump": v_pump, "v_score": v_score,
-        "no_new_low": no_new_low, "is_big": is_big, "fast_long": fast_long, "fast_score": fast_score,
+        "no_new_low": nnl, "is_big": is_big, "fast_long": fast_long, "fast_score": fast_score,
         "good_pump": gp["good_pump"], "good_pump_info": gp, "session_long": session_long,
         "real_min": _rm, "real_min_base_prec": _bp, "real_min_tick": _tk, "real_min_qty": _mq, "real_min_price": _mp, "real_min_spread": _sp}
 
