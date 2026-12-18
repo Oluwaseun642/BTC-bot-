@@ -1,5 +1,7 @@
-# MAIN V9 FINAL + LIVE WEIGHTS + TRAILING LOCK - FUT LONG 50x + SPOT DIP - Brain = data_engine V9.1
-# ENTRY: World (Macro 60% + Live 40%) >= Per-Coin Need (60-70%) OR Compensation (Need-5% + Hunter 8/9 + Vol 3x)
+# MAIN V9.2 + LIVE WEIGHTS + TRAILING LOCK - FUT LONG 50x + SPOT DIP - Brain = data_engine V9.2
+# ENTRY: World (Macro 40% + Live 60%) >= Per-Coin Need (60-70%)
+# OR Compensation (Need-5% + Hunter 7/9 + Vol 2x)
+# OR LIVE PUMP (Live>=80% + Hunter>=6/9 + Vol>=1.5x + Chg5>0.15% + World>=40%)
 # + Hunter LONG >=6/9 + GoodPump True + SessionLong True. Monster 2 polls / Good 3 polls. No max FUT.
 # WEAK TP TRAILING: Secured = Fee+Spread+Funding+$0.30. Confirmed peak 2 polls. Breathe $150 wick room.
 # WARNING below floor: need 2/4 weak + confirm 2 polls. HARD extra $100 wick: weak>=1 or net<=secured protect.
@@ -164,10 +166,16 @@ def decide_v9(sym, sig, usdt_rising):
     h_ok, hs = hunters_ok(sig)
     good = bool(sig.get("good_pump"))
     sess = bool(sig.get("session_long"))
+    vol = sig.get("vol_ratio", 0) or 0
+    live = sig.get("live_cert", 0) or 0
     need = WORLD_NEED.get(sym, 70)
     per_coin_pass = wc >= need and wd == "LONG" and h_ok and good and sess
-    if not per_coin_pass and wd == "LONG" and good and sess:
-        if wc >= need - 5 and hs >= 8 and (sig.get("vol_ratio", 0) or 0) >= 3.0:
+    if not per_coin_pass and wd == "LONG" and good and sess and h_ok:
+        if wc >= need - 5 and hs >= 7 and vol >= 2.0:
+            per_coin_pass = True
+    # V9.2 LIVE PUMP override: coin dey pump for ground even if Macro red
+    if not per_coin_pass and good and sess and h_ok:
+        if live >= 80 and hs >= 6 and vol >= 1.5 and chg5 > 0.15 and wc >= 40:
             per_coin_pass = True
     if usdt_rising and per_coin_pass:
         return "WAIT_USDT", wc, wd, hs, chg5, False, False
@@ -271,7 +279,7 @@ def sync_live():
     except Exception as e: log(f"[SYNC-FUT FAIL] {e}")
 
 def reset(sym):
-    log(f"[RESET] {sym} Legacy closed, now on V9 FINAL + TRAILING LOCK")
+    log(f"[RESET] {sym} Legacy closed, now on V9.2 + TRAILING LOCK")
     STATE[sym] = {"mode": "", "avg": 0, "qty": 0, "spent": 0, "margin": 0, "last_buy": 0, "last_tp": 0, "last_tp_price": 0, "enter_by": "", "dca": 0, "tp": 0, "sl": 0, "cool": time.time() + COOL_TP, "legacy": False, "peak_net": 0, "locked": False, "lock_need": 0.0, "hunter_entry": 0, "pre_qty": 0, "pre_tp": 0, "pre_sl": 0, "trail_peak_net": 0, "peak_candidate_net": 0, "peak_candidate_polls": 0}
     PUMP_WATCH[sym] = 0; WEAK_WATCH[sym] = 0
 
@@ -296,7 +304,7 @@ threading.Thread(target=ping, daemon=True).start()
 
 TOTAL_NEED = sync_mins()
 DEPLOY_BAL = bal()
-log(f"START MAIN V9 FINAL + TRAILING LOCK Bal ${DEPLOY_BAL:.2f} | 11 coins FUT LONG 50x + SPOT DIP | World Macro60+Live40 >= Per-Coin 60-70% OR Comp | Hunters LONG>=6/9 + GoodPump + SessionLong | Monster 2 polls / Good 3 polls | Weak TP Trailing Breathe150 Warning2weak2polls Hard100 | No Max FUT | USDT.D Guard | Poll {POLL}s")
+log(f"START MAIN V9.2 + TRAILING LOCK Bal ${DEPLOY_BAL:.2f} | 11 coins FUT LONG 50x + SPOT DIP | World Macro40+Live60 >= Per-Coin 60-70% OR Comp Hunter7 Vol2x OR LIVE PUMP Live80 Hunter6 Vol1.5 | Hunters LONG>=6/9 + GoodPump + SessionLong | Monster 2 polls / Good 3 polls | No Max FUT | USDT.D Guard | Poll {POLL}s")
 sync_live()
 
 while True:
@@ -316,8 +324,8 @@ while True:
             try: _, candles = get_price_and_candles(sym); sig = get_signal(price, candles, symbol=sym)
             except Exception as e: log(f"[SIG-FAIL] {sym} {e}"); continue
             decision, wc, wd, hs, chg5, fut_pass, monster = decide_v9(sym, sig, usdt_rising)
-            if decision == "WAIT" and wc >= 55 and hs >= 6 and bool(sig.get("good_pump")):
-                log(f"[NEAR-MISS] {sym} World {wc}% need {WORLD_NEED.get(sym,70)}% Hunter {hs}/9 GoodPump True Session {sig.get('session_long')} Vol {sig.get('vol_ratio')}x LiveW {sig.get('live_weights')} - skipped")
+            if decision == "WAIT" and wc >= 45 and hs >= 5 and bool(sig.get("good_pump")):
+                log(f"[NEAR-MISS] {sym} World {wc}% need {WORLD_NEED.get(sym,70)}% Macro {sig.get('macro_cert')}% Live {sig.get('live_cert')}% Hunter {hs}/9 GoodPump True Session {sig.get('session_long')} Vol {sig.get('vol_ratio')}x Chg5 {round(chg5 or 0,3)}% - skipped")
             if decision == "FUT_CAND":
                 if STATE[sym]["mode"] == "":
                     PUMP_WATCH[sym] += 1
@@ -326,7 +334,7 @@ while True:
                         _sp = sig.get("spread_pct") or 0.05; _tpn, _r = tp_calc(_sp, BTC_P, True); _sln = sl_pct(BTC_P)
                         _q = fut_qty_per_coin(sym, price)
                         STATE[sym].update({"pre_qty": _q, "pre_tp": price * (1 + _tpn), "pre_sl": price * (1 - _sln)})
-                    log(f"[PUMP WATCH] {sym} {PUMP_WATCH[sym]}/{need} {'MONSTER' if monster else 'GOOD'} World {wc}% Hunters {hs}/9 GoodPump {sig.get('good_pump')} SessionLong {sig.get('session_long')} Vol {sig.get('vol_ratio')}x Chg5 {chg5}% - dey confirm")
+                    log(f"[PUMP WATCH] {sym} {PUMP_WATCH[sym]}/{need} {'MONSTER' if monster else 'GOOD'} World {wc}% Macro {sig.get('macro_cert')}% Live {sig.get('live_cert')}% Hunters {hs}/9 GoodPump {sig.get('good_pump')} SessionLong {sig.get('session_long')} Vol {sig.get('vol_ratio')}x Chg5 {round(chg5 or 0,3)}% - dey confirm")
                     if PUMP_WATCH[sym] < need:
                         decision = "WAIT_PUMP"
                     else:
@@ -340,7 +348,7 @@ while True:
                     log(f"[PUMP FAKE] {sym} pump die - World {wc}% Hunters {hs}/9 GoodPump {sig.get('good_pump')} - reset 0, no enter")
                     PUMP_WATCH[sym] = 0
             if decision == "WAIT_USDT": log(f"[USDT.D PAUSE] {sym} World {wc}% Hunters {hs}/9 but USDT.D rising - FUT pause, Spot only")
-            reason = f"World {wc}% {wd} | Hunter {hs}/9 {sig.get('hunt_dir')} | GoodPump {sig.get('good_pump')} Session {sig.get('session_long')} Vol {sig.get('vol_ratio')}x | Chg5 {chg5}% | Mom {sig.get('mom_dir')} {sig.get('mom_score')}/4 | Chg1h {sig.get('chg1h')}%"
+            reason = f"World {wc}% {wd} Macro {sig.get('macro_cert')}% Live {sig.get('live_cert')}% | Hunter {hs}/9 {sig.get('hunt_dir')} | GoodPump {sig.get('good_pump')} Session {sig.get('session_long')} Vol {sig.get('vol_ratio')}x | Chg5 {round(chg5 or 0,3)}% | Mom {sig.get('mom_dir')} {sig.get('mom_score')}/4 | Chg1h {sig.get('chg1h')}%"
             scored.append((wc, sym, price, decision, reason, sig, hs, chg5))
         if not scored: log("[WAIT] No signal"); time.sleep(POLL); continue
         scored.sort(key=lambda x: -x[0])
