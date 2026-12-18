@@ -1,11 +1,9 @@
-# MAIN V9.2 + LIVE WEIGHTS + TRAILING LOCK - FUT LONG 50x + SPOT DIP - Brain = data_engine V9.2
+# MAIN V9.3 PER-COIN + LIVE WEIGHTS + TRAILING LOCK - FUT LONG 50x + SPOT DIP - Brain = data_engine V9.2
 # ENTRY: World (Macro 40% + Live 60%) >= Per-Coin Need (60-70%)
-# OR Compensation (Need-5% + Hunter 7/9 + Vol 2x)
-# OR LIVE PUMP (Live>=80% + Hunter>=6/9 + Vol>=1.5x + Chg5>0.15% + World>=40%)
-# + Hunter LONG >=6/9 + GoodPump True + SessionLong True. Monster 2 polls / Good 3 polls. No max FUT.
+# OR Compensation (Need-5% + Hunter 7/9 + Vol per-coin+0.5)
+# OR LIVE PUMP per-coin: Live>=80% + Hunter>=6/9 + Vol/Chg5 per COIN_RULES + World>=40%
+# Strong Hunter>=8: Chg5 need lower per coin. + GoodPump + SessionLong. Monster 2 polls / Good 3 polls.
 # WEAK TP TRAILING: Secured = Fee+Spread+Funding+$0.30. Confirmed peak 2 polls. Breathe $150 wick room.
-# WARNING below floor: need 2/4 weak + confirm 2 polls. HARD extra $100 wick: weak>=1 or net<=secured protect.
-# Wick alone no TP. If strong -> HOLD to Full TP. COOLDOWN: SL 5min, TP 60s.
 # SPOT: Dip -1.5%, TP over fees, DCA -0.8%/-1.6%/-2.4%, No SL. USDT.D Guard.
 import os, time, threading, traceback, datetime, math, requests
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -36,6 +34,20 @@ PUMP_WATCH = {s: 0 for s in COINS}
 WEAK_WATCH = {s: 0 for s in COINS}
 USDT_D_LAST, USDT_D_RISING = 0.0, False
 WORLD_NEED = {"BTCUSDT": 70, "ETHUSDT": 70, "SOLUSDT": 65, "SUIUSDT": 65, "HYPEUSDT": 65, "AVAXUSDT": 65, "LINKUSDT": 65, "DOGEUSDT": 62, "XRPUSDT": 62, "XAUTUSDT": 60, "BNBUSDT": 60}
+# V9.3 per-coin LIVE PUMP rules: chg = Chg5 need, chg_strong = Hunter>=8, vol = Vol need, live = Live need
+COIN_RULES = {
+ "XAUTUSDT": {"chg": 0.05, "chg_strong": 0.03, "vol": 1.1, "live": 80},
+ "BTCUSDT":  {"chg": 0.10, "chg_strong": 0.07, "vol": 1.3, "live": 80},
+ "ETHUSDT":  {"chg": 0.12, "chg_strong": 0.08, "vol": 1.4, "live": 80},
+ "BNBUSDT":  {"chg": 0.12, "chg_strong": 0.08, "vol": 1.4, "live": 80},
+ "XRPUSDT":  {"chg": 0.15, "chg_strong": 0.10, "vol": 1.5, "live": 80},
+ "LINKUSDT": {"chg": 0.15, "chg_strong": 0.10, "vol": 1.5, "live": 80},
+ "SOLUSDT":  {"chg": 0.18, "chg_strong": 0.10, "vol": 1.5, "live": 80},
+ "SUIUSDT":  {"chg": 0.18, "chg_strong": 0.10, "vol": 1.5, "live": 80},
+ "HYPEUSDT": {"chg": 0.18, "chg_strong": 0.10, "vol": 1.5, "live": 80},
+ "AVAXUSDT": {"chg": 0.18, "chg_strong": 0.10, "vol": 1.5, "live": 80},
+ "DOGEUSDT": {"chg": 0.20, "chg_strong": 0.12, "vol": 1.6, "live": 80},
+}
 
 STATE = {s: {"mode": "", "avg": 0, "qty": 0, "spent": 0, "margin": 0, "last_buy": 0, "last_tp": 0, "last_tp_price": 0, "enter_by": "", "dca": 0, "tp": 0, "sl": 0, "cool": 0, "legacy": False, "peak_net": 0, "locked": False, "lock_need": 0.0, "hunter_entry": 0, "pre_qty": 0, "pre_tp": 0, "pre_sl": 0, "trail_peak_net": 0, "peak_candidate_net": 0, "peak_candidate_polls": 0} for s in COINS}
 DAY_PROFIT, DAY_TRADES, CUR_DAY, LAST_MIN_LOG = 0, 0, datetime.datetime.now().day, 0
@@ -155,9 +167,10 @@ def hunters_ok(sig):
     if hd != "LONG": return False, hs
     return hs >= 6, hs
 
-def is_monster(sig, wc, hs, chg5):
+def is_monster(sym, sig, wc, hs, chg5):
     vol = sig.get("vol_ratio", 0) or 0
-    return wc >= 85 and hs >= 8 and vol >= 3.0 and (chg5 or 0) > 0.5
+    rule = COIN_RULES.get(sym, {"chg": 0.15, "vol": 1.5})
+    return wc >= 85 and hs >= 8 and vol >= rule["vol"] * 2 and (chg5 or 0) > rule["chg"] * 3
 
 def decide_v9(sym, sig, usdt_rising):
     wc = sig.get("world_cert", sig.get("cert", 0)) or 0
@@ -169,18 +182,20 @@ def decide_v9(sym, sig, usdt_rising):
     vol = sig.get("vol_ratio", 0) or 0
     live = sig.get("live_cert", 0) or 0
     need = WORLD_NEED.get(sym, 70)
+    rule = COIN_RULES.get(sym, {"chg": 0.15, "chg_strong": 0.10, "vol": 1.5, "live": 80})
+    chg_need = rule["chg_strong"] if hs >= 8 else rule["chg"]
     per_coin_pass = wc >= need and wd == "LONG" and h_ok and good and sess
     if not per_coin_pass and wd == "LONG" and good and sess and h_ok:
-        if wc >= need - 5 and hs >= 7 and vol >= 2.0:
+        if wc >= need - 5 and hs >= 7 and vol >= rule["vol"] + 0.5:
             per_coin_pass = True
-    # V9.2 LIVE PUMP override: coin dey pump for ground even if Macro red
+    # V9.3 LIVE PUMP override per-coin
     if not per_coin_pass and good and sess and h_ok:
-        if live >= 80 and hs >= 6 and vol >= 1.5 and chg5 > 0.15 and wc >= 40:
+        if live >= rule["live"] and hs >= 6 and vol >= rule["vol"] and chg5 > chg_need and wc >= 40:
             per_coin_pass = True
     if usdt_rising and per_coin_pass:
         return "WAIT_USDT", wc, wd, hs, chg5, False, False
     if per_coin_pass:
-        monster = is_monster(sig, wc, hs, chg5)
+        monster = is_monster(sym, sig, wc, hs, chg5)
         return "FUT_CAND", wc, wd, hs, chg5, True, monster
     if chg5 < -1.5:
         return "SPOT_DIP", wc, wd, hs, chg5, False, False
@@ -279,7 +294,7 @@ def sync_live():
     except Exception as e: log(f"[SYNC-FUT FAIL] {e}")
 
 def reset(sym):
-    log(f"[RESET] {sym} Legacy closed, now on V9.2 + TRAILING LOCK")
+    log(f"[RESET] {sym} Legacy closed, now on V9.3 PER-COIN + TRAILING LOCK")
     STATE[sym] = {"mode": "", "avg": 0, "qty": 0, "spent": 0, "margin": 0, "last_buy": 0, "last_tp": 0, "last_tp_price": 0, "enter_by": "", "dca": 0, "tp": 0, "sl": 0, "cool": time.time() + COOL_TP, "legacy": False, "peak_net": 0, "locked": False, "lock_need": 0.0, "hunter_entry": 0, "pre_qty": 0, "pre_tp": 0, "pre_sl": 0, "trail_peak_net": 0, "peak_candidate_net": 0, "peak_candidate_polls": 0}
     PUMP_WATCH[sym] = 0; WEAK_WATCH[sym] = 0
 
@@ -304,7 +319,7 @@ threading.Thread(target=ping, daemon=True).start()
 
 TOTAL_NEED = sync_mins()
 DEPLOY_BAL = bal()
-log(f"START MAIN V9.2 + TRAILING LOCK Bal ${DEPLOY_BAL:.2f} | 11 coins FUT LONG 50x + SPOT DIP | World Macro40+Live60 >= Per-Coin 60-70% OR Comp Hunter7 Vol2x OR LIVE PUMP Live80 Hunter6 Vol1.5 | Hunters LONG>=6/9 + GoodPump + SessionLong | Monster 2 polls / Good 3 polls | No Max FUT | USDT.D Guard | Poll {POLL}s")
+log(f"START MAIN V9.3 PER-COIN + TRAILING LOCK Bal ${DEPLOY_BAL:.2f} | 11 coins FUT LONG 50x + SPOT DIP | World Macro40+Live60 OR Comp OR LIVE PUMP per-coin Chg/Vol | Hunters LONG>=6/9 + GoodPump + SessionLong | Monster 2 polls / Good 3 polls | No Max FUT | USDT.D Guard | Poll {POLL}s")
 sync_live()
 
 while True:
@@ -325,7 +340,8 @@ while True:
             except Exception as e: log(f"[SIG-FAIL] {sym} {e}"); continue
             decision, wc, wd, hs, chg5, fut_pass, monster = decide_v9(sym, sig, usdt_rising)
             if decision == "WAIT" and wc >= 45 and hs >= 5 and bool(sig.get("good_pump")):
-                log(f"[NEAR-MISS] {sym} World {wc}% need {WORLD_NEED.get(sym,70)}% Macro {sig.get('macro_cert')}% Live {sig.get('live_cert')}% Hunter {hs}/9 GoodPump True Session {sig.get('session_long')} Vol {sig.get('vol_ratio')}x Chg5 {round(chg5 or 0,3)}% - skipped")
+                _rule = COIN_RULES.get(sym, {})
+                log(f"[NEAR-MISS] {sym} World {wc}% need {WORLD_NEED.get(sym,70)}% Macro {sig.get('macro_cert')}% Live {sig.get('live_cert')}%/{_rule.get('live')} Hunter {hs}/9 GoodPump True Session {sig.get('session_long')} Vol {sig.get('vol_ratio')}x/{_rule.get('vol')} Chg5 {round(chg5 or 0,3)}%/{_rule.get('chg_strong') if hs >= 8 else _rule.get('chg')} - skipped")
             if decision == "FUT_CAND":
                 if STATE[sym]["mode"] == "":
                     PUMP_WATCH[sym] += 1
